@@ -59,8 +59,13 @@ impl Sandbox {
                 concat!(
                     "#!/bin/sh\n",
                     "printf '%s\\n' \"$*\" >> '{dir}/rex.log'\n",
-                    "block=$(printf '%s' \"$4\" | sed -n 's/.*\"block_id\":\"\\([^\"]*\\)\".*/\\1/p')\n",
-                    "for f in '{dir}'/\"reply.$3.$block.json\" '{dir}'/\"reply.$3.json\" '{dir}/reply.json'; do\n",
+                    "method=''; last=''; previous=''\n",
+                    "for arg in \"$@\"; do\n",
+                    "  if [ \"$previous\" = 'call' ]; then method=\"$arg\"; fi\n",
+                    "  previous=\"$arg\"; last=\"$arg\"\n",
+                    "done\n",
+                    "block=$(printf '%s' \"$last\" | sed -n 's/.*\"block_id\":\"\\([^\"]*\\)\".*/\\1/p')\n",
+                    "for f in '{dir}'/\"reply.$method.$block.json\" '{dir}'/\"reply.$method.json\" '{dir}/reply.json'; do\n",
                     "  if [ -f \"$f\" ]; then cat \"$f\"; exit 0; fi\n",
                     "done\n",
                 ),
@@ -302,6 +307,36 @@ fn jump_creates_the_session_in_the_shell_given_on_the_command_line() {
 }
 
 #[test]
+fn jump_forwards_a_remote_preset_host_and_keeps_its_cwd_literal() {
+    let s = Sandbox::new();
+    s.preset(
+        "r.json",
+        r#"{"name":"remote","tabs":[{"cwd":"~/work","host":"host:abc","run":"nvim"},{"cwd":"~/local"}]}"#,
+    );
+    let reply = r#"{"session_id":"session:new","initial_windows":[{"window_id":"window:first"}]}"#;
+
+    let out = s.run(reply, &["jump", "--", "remote"]);
+
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(
+        stdout(&out),
+        "{\"session_id\":\"session:new\",\"window_id\":\"window:first\"}\n"
+    );
+    let home = s.path("home");
+    let create = format!(
+        concat!(
+            r#"api call session.create {{"label":"remote","initial_windows":["#,
+            r#"{{"layout":{{"block":{{"flavor":"com.superlogical.terminal.shell","options":{{"#,
+            r#""cwd":"~/work","initial_input":"nvim\n"}},"host":"host:abc"}}}}}},"#,
+            r#"{{"layout":{{"block":{{"flavor":"com.superlogical.terminal.shell","options":{{"#,
+            r#""cwd":"{home}/local"}}}}}}}}]}}"#
+        ),
+        home = Path::new(&home).display(),
+    );
+    assert_eq!(s.calls(), format!("api call session.list {{}}\n{create}\n"));
+}
+
+#[test]
 fn rex_shell_sets_the_shell_like_the_option() {
     let s = Sandbox::new();
     s.preset(
@@ -472,6 +507,63 @@ const ALL_SAVE_CALLS: &str = concat!(
     "api call com.superlogical.terminal.pwd {\"session_id\":\"session:1\",\"block_id\":\"block:c\"}\n",
     "api call com.superlogical.terminal.process {\"session_id\":\"session:1\",\"block_id\":\"block:c\"}\n",
 );
+
+#[test]
+fn save_preserves_a_remote_host_and_absolute_cwd() {
+    let s = Sandbox::new();
+    let home = s.path("home");
+    s.reply(
+        "session.view",
+        concat!(
+            r#"{"session_id":"session:1","label":"remote app","windows":["#,
+            r#"{"window_id":"window:1","focused_block_id":"block:a","layers":[{"blocks":["#,
+            r#"{"block_id":"block:a","flavor":"com.superlogical.terminal.shell","host":"host:abc"}]}]}]}"#
+        ),
+    );
+    s.reply(
+        "com.superlogical.terminal.pwd@block:a",
+        &format!(
+            r#"{{"pwd":"file://host{}/code/app"}}"#,
+            home.display()
+        ),
+    );
+    s.reply(
+        "com.superlogical.terminal.process@block:a",
+        r#"{"foreground":{"pid":999999999,"name":"nvim","argv0":"nvim"}}"#,
+    );
+
+    let out = s.run("{}", &["save", "--", "session:1"]);
+
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let path = s.sessions_file("remote-app.json");
+    assert_eq!(
+        stdout(&out),
+        format!(
+            "{{\"status\":\"created\",\"name\":\"remote app\",\"path\":\"{}\"}}\n",
+            path.display()
+        )
+    );
+    let cwd = format!("{}/code/app", home.display());
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        format!(
+            concat!(
+                "{{\n  \"name\": \"remote app\",\n  \"tabs\": [\n    {{\n",
+                "      \"cwd\": \"{cwd}\",\n      \"run\": \"nvim\",\n",
+                "      \"host\": \"host:abc\"\n    }}\n  ]\n}}\n"
+            ),
+            cwd = cwd
+        )
+    );
+    assert_eq!(
+        s.calls(),
+        concat!(
+            "api call session.view {\"session_id\":\"session:1\"}\n",
+            "api call com.superlogical.terminal.pwd {\"session_id\":\"session:1\",\"block_id\":\"block:a\"}\n",
+            "api call com.superlogical.terminal.process {\"session_id\":\"session:1\",\"block_id\":\"block:a\"}\n",
+        )
+    );
+}
 
 #[test]
 fn menu_save_lists_running_sessions() {
@@ -1575,8 +1667,13 @@ fn write_labelling_rex(s: &Sandbox) {
             concat!(
                 "#!/bin/sh\n",
                 "printf '%s\\n' \"$*\" >> '{dir}/rex.log'\n",
-                "id=$(printf '%s' \"$4\" | sed -n 's/.*\"session_id\":\"\\([^\"]*\\)\".*/\\1/p')\n",
-                "case \"$3\" in\n",
+                "method=''; last=''; previous=''\n",
+                "for arg in \"$@\"; do\n",
+                "  if [ \"$previous\" = 'call' ]; then method=\"$arg\"; fi\n",
+                "  previous=\"$arg\"; last=\"$arg\"\n",
+                "done\n",
+                "id=$(printf '%s' \"$last\" | sed -n 's/.*\"session_id\":\"\\([^\"]*\\)\".*/\\1/p')\n",
+                "case \"$method\" in\n",
                 "  session.view) printf '{{\"session_id\":\"%s\",\"label\":\"%s\",\"windows\":[]}}' \"$id\" \"${{id#session:}}\" ;;\n",
                 "  *) printf '{{}}' ;;\n",
                 "esac\n",
@@ -2469,5 +2566,587 @@ fn sessions_default_to_the_xdg_config_directory_then_home() {
         assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
         assert!(stdout(&out).contains(r#"{"id":"web","#), "{}", stdout(&out));
         fs::remove_file(directory.join("web.json")).unwrap();
+    }
+}
+
+// ---- remote server sessions ----
+
+fn server_calls(calls: &str, server: &str) -> String {
+    calls
+        .lines()
+        .map(|line| format!("-S {server} {line}\n"))
+        .collect()
+}
+
+fn simple_create_call(server: Option<&str>, label: &str) -> String {
+    let prefix = server.map_or_else(String::new, |server| format!("-S {server} "));
+    format!(
+        "{prefix}api call session.create {{\"label\":\"{label}\",\"initial_windows\":[{{\"layout\":{{\"block\":{{\"flavor\":\"com.superlogical.terminal.shell\",\"options\":{{\"cwd\":\"/d\"}}}}}}}}]}}\n"
+    )
+}
+
+#[test]
+fn menu_commands_and_kill_use_the_global_server() {
+    let s = Sandbox::new();
+    let reply = r#"{"sessions":[{"session_id":"session:1","label":"work"}]}"#;
+
+    for mode in ["active", "save", "close"] {
+        fs::write(s.path("rex.log"), "").unwrap();
+        let out = s.run(
+            reply,
+            &["--server", "THD MacBook Pro", "menu", mode],
+        );
+
+        assert_eq!(out.status.code(), Some(0), "{mode}: {}", stderr(&out));
+        assert!(stdout(&out).contains(r#""id":"session:1"#), "{mode}: {}", stdout(&out));
+        assert_eq!(
+            s.calls(),
+            "-S THD MacBook Pro api call session.list {}\n",
+            "{mode}"
+        );
+    }
+
+    fs::write(s.path("rex.log"), "").unwrap();
+    let out = s.run(
+        "{}",
+        &["--server", "THD MacBook Pro", "kill", "--", "session:1"],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(stdout(&out), "");
+    assert_eq!(
+        s.calls(),
+        "-S THD MacBook Pro api call session.destroy {\"session_id\":\"session:1\"}\n"
+    );
+}
+
+#[test]
+fn local_commands_ignore_the_global_server() {
+    let s = Sandbox::new();
+    s.preset("d.json", r#"{"name":"dotfiles","tabs":[{"cwd":"/d"}]}"#);
+
+    for args in [
+        &["--server", "THD MacBook Pro", "menu", "projects"][..],
+        &["--server", "THD MacBook Pro", "menu", "delete"],
+        &["--server", "THD MacBook Pro", "menu", "marks"],
+    ] {
+        let out = s.run("{}", args);
+        assert_eq!(out.status.code(), Some(0), "{args:?}: {}", stderr(&out));
+        assert_eq!(s.calls(), "", "{args:?} must stay local");
+    }
+}
+
+#[test]
+fn jump_uses_the_global_server_for_list_and_create() {
+    let s = Sandbox::new();
+    s.preset("d.json", r#"{"name":"dotfiles","tabs":[{"cwd":"/d"}]}"#);
+    let reply = r#"{"session_id":"session:new","initial_windows":[{"window_id":"window:first"}]}"#;
+
+    let out = s.run(
+        reply,
+        &["--server", "THD MacBook Pro", "jump", "--", "dotfiles"],
+    );
+
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(
+        stdout(&out),
+        "{\"session_id\":\"session:new\",\"window_id\":\"window:first\",\"server\":\"THD MacBook Pro\"}\n"
+    );
+    assert_eq!(
+        s.calls(),
+        format!(
+            "-S THD MacBook Pro api call session.list {{}}\n{}",
+            simple_create_call(Some("THD MacBook Pro"), "dotfiles")
+        )
+    );
+}
+
+#[test]
+fn a_preset_server_overrides_the_global_server_for_jump() {
+    let s = Sandbox::new();
+    s.preset(
+        "d.json",
+        r#"{"name":"dotfiles","server":"THD Preset","tabs":[{"cwd":"/d"}]}"#,
+    );
+    let reply = r#"{"session_id":"session:new","initial_windows":[{"window_id":"window:first"}]}"#;
+
+    let out = s.run(
+        reply,
+        &["--server", "THD Global", "jump", "--", "dotfiles"],
+    );
+
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(
+        stdout(&out),
+        "{\"session_id\":\"session:new\",\"window_id\":\"window:first\",\"server\":\"THD Preset\"}\n"
+    );
+    assert_eq!(
+        s.calls(),
+        format!(
+            "-S THD Preset api call session.list {{}}\n{}",
+            simple_create_call(Some("THD Preset"), "dotfiles")
+        )
+    );
+}
+
+#[test]
+fn reject_invalid_preset_server_values_naming_the_file() {
+    for text in [
+        r#"{"name":"x","server":"","tabs":[{"cwd":"/"}]}"#,
+        r#"{"name":"x","server":null,"tabs":[{"cwd":"/"}]}"#,
+        r#"{"name":"x","server":7,"tabs":[{"cwd":"/"}]}"#,
+    ] {
+        let s = Sandbox::new();
+        s.preset("bad.json", text);
+
+        let out = s.run("{}", &["menu", "projects"]);
+
+        assert_eq!(out.status.code(), Some(1), "{text}");
+        assert_eq!(stdout(&out), "", "{text}");
+        let error = stderr(&out);
+        assert!(error.contains("bad.json"), "{text}: {error}");
+        assert!(error.contains("server"), "{text}: {error}");
+        assert!(error.contains("non-empty string"), "{text}: {error}");
+        assert_eq!(s.calls(), "", "{text}");
+    }
+}
+
+const SAVED_WEB_APP_ON_SERVER: &str = r#"{
+  "name": "web app",
+  "server": "THD MacBook Pro",
+  "tabs": [
+    {
+      "cwd": "~/code/web app",
+      "run": "nvim"
+    },
+    {
+      "cwd": "/tmp"
+    }
+  ]
+}
+"#;
+
+fn saved_web_app_on_server(home: &Path) -> String {
+    SAVED_WEB_APP_ON_SERVER.replace("~/", &format!("{}/", home.display()))
+}
+
+#[test]
+fn save_uses_the_global_server_and_records_it_in_the_preset() {
+    let s = Sandbox::new();
+    reply_three_tabs(&s, "web app");
+
+    let out = s.run(
+        "{}",
+        &["--server", "THD MacBook Pro", "save", "--", "session:1"],
+    );
+
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(
+        fs::read_to_string(s.sessions_file("web-app.json")).unwrap(),
+        saved_web_app_on_server(&s.path("home"))
+    );
+    assert_eq!(
+        s.calls(),
+        server_calls(ALL_SAVE_CALLS, "THD MacBook Pro")
+    );
+}
+
+#[test]
+fn save_overwrite_with_the_global_server_writes_server_into_the_preset() {
+    let s = Sandbox::new();
+    s.preset(
+        "custom.json",
+        r#"{"name":"web app","tabs":[{"cwd":"/old"}]}"#,
+    );
+    reply_three_tabs(&s, "web app");
+
+    let out = s.run(
+        "{}",
+        &[
+            "--server",
+            "THD MacBook Pro",
+            "save",
+            "--overwrite",
+            "web app",
+            "--",
+            "session:1",
+        ],
+    );
+
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(
+        fs::read_to_string(s.sessions_file("custom.json")).unwrap(),
+        saved_web_app_on_server(&s.path("home"))
+    );
+    assert_eq!(
+        s.calls(),
+        server_calls(ALL_SAVE_CALLS, "THD MacBook Pro")
+    );
+}
+
+#[test]
+fn mark_uses_the_global_server_and_records_it_in_the_saved_preset() {
+    let s = Sandbox::new();
+    reply_three_tabs(&s, "web app");
+
+    let out = s.run(
+        "{}",
+        &["--server", "THD MacBook Pro", "mark", "--", "session:1"],
+    );
+
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(
+        stdout(&out),
+        "{\"status\":\"added\",\"name\":\"web app\",\"position\":1,\"key\":\"q\",\"saved\":true}\n"
+    );
+    assert_eq!(
+        fs::read_to_string(s.sessions_file("web-app.json")).unwrap(),
+        saved_web_app_on_server(&s.path("home"))
+    );
+    assert_eq!(
+        s.calls(),
+        server_calls(ALL_SAVE_CALLS, "THD MacBook Pro")
+    );
+}
+
+#[test]
+fn jump_mark_uses_the_presets_server_override_to_check_and_recreate() {
+    let s = Sandbox::new();
+    s.preset(
+        "d.json",
+        r#"{"name":"dotfiles","server":"THD Preset","tabs":[{"cwd":"/d"}]}"#,
+    );
+    s.marks(&[("dotfiles", Some("session:gone"))]);
+    let reply = r#"{"session_id":"session:new","initial_windows":[{"window_id":"window:first"}]}"#;
+
+    let out = s.run(
+        reply,
+        &[
+            "--server",
+            "THD Global",
+            "jump-mark",
+            "--position",
+            "1",
+        ],
+    );
+
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(
+        s.read_marks(),
+        Some(owned(&[("dotfiles", Some("session:new"))]))
+    );
+    assert_eq!(
+        s.calls(),
+        format!(
+            "-S THD Preset api call session.list {{}}\n{}",
+            simple_create_call(Some("THD Preset"), "dotfiles")
+        )
+    );
+}
+
+#[test]
+fn jump_mark_without_a_preset_uses_the_global_server_and_keeps_the_error() {
+    let s = Sandbox::new();
+    s.preset("d.json", r#"{"name":"dotfiles","tabs":[{"cwd":"/d"}]}"#);
+    s.marks(&[("ghost", Some("session:9"))]);
+
+    let out = s.run(
+        "{}",
+        &[
+            "--server",
+            "THD MacBook Pro",
+            "jump-mark",
+            "--position",
+            "1",
+        ],
+    );
+
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(stdout(&out), "");
+    assert_eq!(
+        stderr(&out),
+        "rex-session-manager: mark ghost has no running session and no preset; unmark it\n"
+    );
+    assert_eq!(
+        s.calls(),
+        "-S THD MacBook Pro api call session.list {}\n"
+    );
+}
+
+#[test]
+fn help_lists_the_server_option() {
+    let s = Sandbox::new();
+
+    let out = s.run("{}", &["--help"]);
+
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(
+        stdout(&out).contains("--server <HOST>"),
+        "{}",
+        stdout(&out)
+    );
+    assert_eq!(s.calls(), "");
+}
+
+#[test]
+fn empty_server_is_refused_without_calling_rex() {
+    let s = Sandbox::new();
+
+    let out = s.run("{}", &["--server", "", "menu", "active"]);
+
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(stdout(&out), "");
+    assert!(stderr(&out).contains("server"), "{}", stderr(&out));
+    assert_eq!(s.calls(), "");
+}
+
+#[test]
+fn init_passes_the_server_to_the_require_line() {
+    let s = InitSandbox::new();
+
+    let out = s.run(&["--server", "THD MacBook Pro", "init"]);
+
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(stderr(&out), "");
+    assert_eq!(
+        fs::read_to_string(s.file("init.lua")).unwrap(),
+        "require(\"rex_session_manager\").setup(\"ctrl+a\", \
+         { server = \"THD MacBook Pro\" })\n"
+    );
+
+    let both = InitSandbox::new();
+    let out = both.run(&[
+        "--shell",
+        "/opt/homebrew/bin/fish",
+        "--server",
+        "THD MacBook Pro",
+        "init",
+        "--prefix",
+        "ctrl+b",
+    ]);
+
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(
+        fs::read_to_string(both.file("init.lua")).unwrap(),
+        "require(\"rex_session_manager\").setup(\"ctrl+b\", \
+         { shell = \"/opt/homebrew/bin/fish\", server = \"THD MacBook Pro\" })\n"
+    );
+
+    let present = InitSandbox::new();
+    present.init_lua("require(\"rex_session_manager\").setup(\"ctrl+a\")\n");
+    let out = present.run(&["--server", "THD MacBook Pro", "init"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(stdout(&out).contains("\"init_lua\":{\"status\":\"present\""));
+    assert_eq!(
+        fs::read_to_string(present.file("init.lua")).unwrap(),
+        "require(\"rex_session_manager\").setup(\"ctrl+a\")\n"
+    );
+}
+
+#[test]
+fn init_stdout_bridge_supports_the_server_option() {
+    let s = InitSandbox::new();
+
+    let out = s.run(&["init", "--stdout"]);
+
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let lua = stdout(&out);
+    for expected in [
+        "M.SERVER = nil",
+        "\"--server\"",
+        "options.server",
+        "M.SERVER = options.server",
+        "setup: server must be a non-empty string",
+    ] {
+        assert!(lua.contains(expected), "missing {expected}");
+    }
+}
+
+// ---- remote session selection ----
+
+const LOCAL_APP_CLIENT: &str = r#"{
+  "client": {
+    "client_id": "client-local",
+    "info": {"kind": "app", "platform": "macos", "name": "Rex", "label": "Camilo's MacBook Pro"},
+    "connection_state": "connected"
+  },
+  "actions": []
+}"#;
+
+const LIST_WRONG_LABEL_THEN_MATCH: &str = r#"{
+  "clients": [
+    {
+      "client_id": "client-other-app",
+      "info": {"kind": "app", "platform": "macos", "name": "Rex", "label": "Other Mac"},
+      "connection_state": "connected"
+    },
+    {
+      "client_id": "client-disconnected",
+      "info": {"kind": "app", "platform": "macos", "name": "Rex", "label": "Camilo's MacBook Pro"},
+      "connection_state": "disconnected"
+    },
+    {
+      "client_id": "client-remote",
+      "info": {"kind": "app", "platform": "macos", "name": "Rex", "label": "Camilo's MacBook Pro"},
+      "connection_state": "connected"
+    }
+  ]
+}"#;
+
+fn assert_perform_line(line: &str, server: Option<&str>, expected: &serde_json::Value, expected_timeout_max: u64) {
+    let prefix = match server {
+        Some(server) => format!("-S {server} "),
+        None => String::new(),
+    } + "api call client.perform ";
+    let payload = line.strip_prefix(&prefix).unwrap_or_else(|| panic!("unexpected line: {line}"));
+    let value: serde_json::Value = serde_json::from_str(payload).unwrap();
+    for key in ["client_id", "action", "args"] {
+        assert_eq!(value[key], expected[key], "{key} in {payload}");
+    }
+    let timeout = value["timeout_ms"].as_u64().unwrap();
+    assert!(
+        (1..=expected_timeout_max).contains(&timeout),
+        "timeout_ms {timeout} out of range in {payload}"
+    );
+    assert_eq!(value.as_object().unwrap().len(), 4, "{payload}");
+}
+
+#[test]
+fn select_uses_the_target_servers_matching_client_and_performs_session_select() {
+    let s = Sandbox::new();
+    s.reply("client.inspect", LOCAL_APP_CLIENT);
+    s.reply("client.list", LIST_WRONG_LABEL_THEN_MATCH);
+    s.reply("client.perform", "{}");
+
+    let out = s.run(
+        "{}",
+        &[
+            "--server",
+            "THD Global",
+            "select",
+            "--target-server",
+            "THD MacBook Pro",
+            "--client-id",
+            "client-local",
+            "--window-id",
+            "window:9",
+            "--",
+            "session:remote",
+        ],
+    );
+
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(stdout(&out), "");
+    assert_eq!(stderr(&out), "");
+    let calls = s.calls();
+    let lines: Vec<_> = calls.lines().collect();
+    assert_eq!(lines.len(), 3, "{calls}");
+    assert_eq!(
+        lines[0],
+        r#"api call client.inspect {"client_id":"client-local"}"#
+    );
+    assert_eq!(
+        lines[1],
+        r#"-S THD MacBook Pro api call client.list {}"#
+    );
+    assert_perform_line(
+        lines[2],
+        Some("THD MacBook Pro"),
+        &serde_json::json!({
+            "client_id": "client-remote",
+            "action": "session.select",
+            "args": {"session_id": "session:remote", "window_id": "window:9"}
+        }),
+        10000,
+    );
+}
+
+#[test]
+fn select_without_a_target_uses_the_local_server() {
+    let s = Sandbox::new();
+    s.reply("client.inspect", LOCAL_APP_CLIENT);
+    s.reply(
+        "client.list",
+        r#"{"clients":[{"client_id":"client-local","info":{"kind":"app","platform":"macos","name":"Rex","label":"Camilo's MacBook Pro"},"connection_state":"connected"}]}"#,
+    );
+    s.reply("client.perform", "{}");
+
+    let out = s.run(
+        "{}",
+        &[
+            "select",
+            "--client-id",
+            "client-local",
+            "--",
+            "session:local",
+        ],
+    );
+
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(stdout(&out), "");
+    let calls = s.calls();
+    let lines: Vec<_> = calls.lines().collect();
+    assert_eq!(lines.len(), 3, "{calls}");
+    assert_eq!(
+        lines[0],
+        r#"api call client.inspect {"client_id":"client-local"}"#
+    );
+    assert_eq!(lines[1], "api call client.list {}");
+    assert_perform_line(
+        lines[2],
+        None,
+        &serde_json::json!({
+            "client_id": "client-local",
+            "action": "session.select",
+            "args": {"session_id": "session:local"}
+        }),
+        10000,
+    );
+}
+
+#[test]
+fn select_requires_a_non_empty_client_id_without_calling_rex() {
+    for args in [
+        &["select", "--", "session:remote"][..],
+        &["select", "--client-id", "", "--", "session:remote"],
+    ] {
+        let s = Sandbox::new();
+        let out = s.run("{}", args);
+
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
+        assert_eq!(stdout(&out), "", "{args:?}");
+        assert_eq!(
+            stderr(&out),
+            "rex-session-manager: select needs a non-empty --client-id\n",
+            "{args:?}"
+        );
+        assert_eq!(s.calls(), "", "{args:?}");
+    }
+}
+
+#[test]
+fn bridge_routes_remote_targets_to_select_and_keeps_local_queueing() {
+    let s = InitSandbox::new();
+
+    let out = s.run(&["init", "--stdout", "--bin", "/opt/homebrew/bin/rex-session-manager"]);
+
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let lua = stdout(&out);
+    for expected in [
+        "function M.jump(project, client_id)",
+        "function M.jump_mark(...)",
+        "local function jump_mark_with_client(client_id, ...)",
+        "local function select_target(target, client_id)",
+        "target.server ~= nil and target.server ~= \"\"",
+        "M.run(\"select\"",
+        "\"--target-server\"",
+        "M.jump(choice, ctx.client_id)",
+        "jump_mark_with_client(ctx.client_id, \"--\", choice)",
+        "M.jump(args.project, ctx.client_id)",
+        "jump_mark_with_client(ctx.client_id, \"--position\", args.position)",
+        "if M.SERVER ~= nil then",
+        "M.run(\"select\", \"--client-id\", ctx.client_id, \"--\", choice)",
+        "rex.client.queue(\"session.select\"",
+    ] {
+        assert!(lua.contains(expected), "missing {expected}");
     }
 }

@@ -310,16 +310,19 @@ enum MarkStatus {
 ///
 /// The marks file is read before anything is saved, so a broken one changes
 /// nothing. The preset is saved exactly as `save` would, so an unlabelled
-/// session is refused with the same error.
+/// session is refused with the same error. `server` is the Rex server the
+/// session lives on and is recorded in a newly saved preset.
 pub fn mark(
     rex: &impl SessionReader,
+    server: Option<&str>,
     marks: &mut Marks,
     sessions_dir: &Path,
     session_id: &str,
     home: Option<&Path>,
     command_line: impl Fn(u32) -> Option<String>,
 ) -> Result<Marked> {
-    let (name, saved) = match save::save(rex, sessions_dir, session_id, None, home, command_line)? {
+    let (name, saved) =
+        match save::save(rex, server, sessions_dir, session_id, None, home, command_line)? {
         Saved::Created { name, .. } => (name, true),
         Saved::Exists { name, .. } => (name, false),
         Saved::Overwritten { .. } => unreachable!("save without --overwrite never overwrites"),
@@ -450,7 +453,8 @@ pub enum Selector {
 /// name. Otherwise this is `jump` for the name: the one session labelled with
 /// it, else a new session from its preset, in `shell` when one is configured.
 /// A mark with neither is an error. The session found is recorded when it
-/// changed.
+/// changed. The mark's preset is loaded first so its own `server`, when set,
+/// overrides the manager-wide `server` for checking and creating.
 pub fn jump(
     rex: &impl RexApi,
     marks: &mut Marks,
@@ -458,13 +462,18 @@ pub fn jump(
     selector: &Selector,
     home: Option<&Path>,
     shell: Option<&str>,
+    server: Option<&str>,
 ) -> Result<Target> {
     let index = match selector {
         Selector::Position(position) => marks.index_at(*position)?,
         Selector::Name(name) => marks.index_of(name)?,
     };
     let mark = marks.marks[index].clone();
-    let sessions = rex.list_sessions()?;
+    let preset = preset::get(sessions_dir, &mark.name)?;
+    let server = preset
+        .as_ref()
+        .map_or(server, |preset| session::effective_server(preset, server));
+    let sessions = rex.list_sessions(server)?;
 
     let recorded = mark.session_id.as_deref().filter(|id| {
         sessions
@@ -475,6 +484,7 @@ pub fn jump(
         return Ok(Target {
             session_id: id.to_owned(),
             window_id: None,
+            server: server.map(str::to_owned),
         });
     }
 
@@ -482,15 +492,16 @@ pub fn jump(
         Some(session) => Target {
             session_id: session.session_id.clone(),
             window_id: None,
+            server: server.map(str::to_owned),
         },
         None => {
-            let Some(preset) = preset::get(sessions_dir, &mark.name)? else {
+            let Some(preset) = &preset else {
                 bail!(
                     "mark {} has no running session and no preset; unmark it",
                     mark.name
                 );
             };
-            session::create(rex, &preset, home, shell)?
+            session::create(rex, preset, home, shell, server)?
         }
     };
     marks.marks[index].session_id = Some(target.session_id.clone());
@@ -500,7 +511,229 @@ pub fn jump(
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
+
     use super::*;
+
+    #[derive(Default)]
+    struct FakeRex {
+        sessions: Vec<crate::rex::Session>,
+        listed_servers: RefCell<Vec<Option<String>>>,
+        created_servers: RefCell<Vec<Option<String>>>,
+    }
+
+    impl RexApi for FakeRex {
+        fn list_sessions(&self, server: Option<&str>) -> Result<Vec<crate::rex::Session>> {
+            self.listed_servers
+                .borrow_mut()
+                .push(server.map(str::to_owned));
+            Ok(self.sessions.clone())
+        }
+
+        fn create_session(
+            &self,
+            server: Option<&str>,
+            _: &crate::rex::CreateSession,
+        ) -> Result<crate::rex::CreatedSession> {
+            self.created_servers
+                .borrow_mut()
+                .push(server.map(str::to_owned));
+            Ok(crate::rex::CreatedSession {
+                session_id: "session:new".into(),
+                initial_windows: vec![crate::rex::CreatedWindow {
+                    window_id: "window:first".into(),
+                }],
+            })
+        }
+
+        fn destroy_session(&self, _: Option<&str>, _: &str) -> Result<()> {
+            unreachable!("jump_mark never destroys")
+        }
+    }
+
+    fn marks_with(path: &Path, marks: Vec<Mark>) -> Marks {
+        Marks {
+            path: path.join(FILE_NAME),
+            marks,
+            _lock: None,
+        }
+    }
+
+    #[test]
+    fn jump_uses_the_preset_server_override_and_falls_back_to_global() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("d.json"),
+            r#"{"name":"dotfiles","server":"THD Preset","tabs":[{"cwd":"/d"}]}"#,
+        )
+        .unwrap();
+        let rex = FakeRex::default();
+        let mut marks = marks_with(
+            dir.path(),
+            vec![Mark {
+                name: "dotfiles".into(),
+                session_id: Some("session:gone".into()),
+            }],
+        );
+
+        let target = jump(
+            &rex,
+            &mut marks,
+            dir.path(),
+            &Selector::Position(1),
+            None,
+            None,
+            Some("THD Global"),
+        )
+        .unwrap();
+
+        assert_eq!(target.session_id, "session:new");
+        assert_eq!(target.server.as_deref(), Some("THD Preset"));
+        assert_eq!(
+            *rex.listed_servers.borrow(),
+            vec![Some("THD Preset".to_string())]
+        );
+        assert_eq!(
+            *rex.created_servers.borrow(),
+            vec![Some("THD Preset".to_string())]
+        );
+        assert_eq!(marks.marks[0].session_id.as_deref(), Some("session:new"));
+
+        let fallback_dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            fallback_dir.path().join("notes.json"),
+            r#"{"name":"notes","tabs":[{"cwd":"/n"}]}"#,
+        )
+        .unwrap();
+        let fallback = FakeRex::default();
+        let mut marks = marks_with(
+            fallback_dir.path(),
+            vec![Mark {
+                name: "notes".into(),
+                session_id: Some("session:gone".into()),
+            }],
+        );
+        let target = jump(
+            &fallback,
+            &mut marks,
+            fallback_dir.path(),
+            &Selector::Position(1),
+            None,
+            None,
+            Some("THD Global"),
+        )
+        .unwrap();
+        assert_eq!(target.server.as_deref(), Some("THD Global"));
+        assert_eq!(
+            *fallback.listed_servers.borrow(),
+            vec![Some("THD Global".to_string())]
+        );
+        assert_eq!(
+            *fallback.created_servers.borrow(),
+            vec![Some("THD Global".to_string())]
+        );
+    }
+
+    #[test]
+    fn jump_carries_the_effective_server_on_recorded_and_labelled_sessions() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("d.json"),
+            r#"{"name":"dotfiles","server":"THD Preset","tabs":[{"cwd":"/d"}]}"#,
+        )
+        .unwrap();
+        let rex = FakeRex {
+            sessions: vec![crate::rex::Session {
+                session_id: "session:1".into(),
+                label: "dotfiles".into(),
+            }],
+            ..FakeRex::default()
+        };
+        let mut marks = marks_with(
+            dir.path(),
+            vec![Mark {
+                name: "dotfiles".into(),
+                session_id: Some("session:1".into()),
+            }],
+        );
+
+        let target = jump(
+            &rex,
+            &mut marks,
+            dir.path(),
+            &Selector::Position(1),
+            None,
+            None,
+            Some("THD Global"),
+        )
+        .unwrap();
+
+        assert_eq!(target.session_id, "session:1");
+        assert_eq!(target.server.as_deref(), Some("THD Preset"));
+        assert!(rex.created_servers.borrow().is_empty());
+
+        let fallback = FakeRex {
+            sessions: vec![crate::rex::Session {
+                session_id: "session:2".into(),
+                label: "ghost".into(),
+            }],
+            ..FakeRex::default()
+        };
+        let mut marks = marks_with(
+            dir.path(),
+            vec![Mark {
+                name: "ghost".into(),
+                session_id: Some("session:gone".into()),
+            }],
+        );
+        let target = jump(
+            &fallback,
+            &mut marks,
+            dir.path(),
+            &Selector::Position(1),
+            None,
+            None,
+            Some("THD Global"),
+        )
+        .unwrap();
+
+        assert_eq!(target.session_id, "session:2");
+        assert_eq!(target.server.as_deref(), Some("THD Global"));
+    }
+
+    #[test]
+    fn jump_without_a_preset_uses_global_server_and_keeps_the_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let rex = FakeRex::default();
+        let mut marks = marks_with(
+            dir.path(),
+            vec![Mark {
+                name: "ghost".into(),
+                session_id: Some("session:9".into()),
+            }],
+        );
+
+        let error = jump(
+            &rex,
+            &mut marks,
+            dir.path(),
+            &Selector::Position(1),
+            None,
+            None,
+            Some("THD Global"),
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "mark ghost has no running session and no preset; unmark it"
+        );
+        assert_eq!(
+            *rex.listed_servers.borrow(),
+            vec![Some("THD Global".to_string())]
+        );
+        assert!(rex.created_servers.borrow().is_empty());
+    }
 
     #[test]
     fn a_missing_session_id_is_left_out_of_the_file() {

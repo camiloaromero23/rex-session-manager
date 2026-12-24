@@ -237,12 +237,14 @@ mod tests {
         let tab = Tab {
             cwd: "/".into(),
             run: None,
+            host: None,
         };
         let presets = Presets::from([
             (
                 "notes".into(),
                 Preset {
                     name: "notes".into(),
+                    server: None,
                     tabs: vec![tab.clone()],
                 },
             ),
@@ -250,6 +252,7 @@ mod tests {
                 "dotfiles".into(),
                 Preset {
                     name: "dotfiles".into(),
+                    server: None,
                     tabs: vec![tab],
                 },
             ),

@@ -92,6 +92,35 @@ macOS login shell — as a login shell. That is not the Rex app's
 `run`, `jump`, or `jump_mark` without `setup` means setting the module's own
 `M.SHELL` instead.
 
+Pass the Rex server sessions should live on when it is not the local server —
+`--server HOST` writes it into the require line, alongside `--shell` when both
+are given, and the bridge passes `--server HOST` to every binary call:
+
+```sh
+rex-session-manager --server "THD MacBook Pro" init
+```
+
+which appends:
+
+```lua
+require("rex_session_manager").setup("ctrl+a", { server = "THD MacBook Pro" })
+```
+
+With both options it writes
+`setup("ctrl+a", { shell = "/opt/homebrew/bin/fish", server = "THD MacBook Pro" })`.
+`server` is a non-empty Rex server host label (it may contain spaces); left out,
+the local Rex server is used. The bridge exposes `M.SERVER` like `M.SHELL` for
+calls made without `setup`. Sessions live on the selected Rex server, while
+presets and marks stay in the local files on this machine.
+
+Selecting a session on a remote server uses the target server's connection for
+the same Rex app client, matched by the invoking app's kind, platform, name, and
+label. It waits up to 10 seconds for a slow remote connection to appear and
+accept `session.select`, retrying within that deadline; if the app connection
+is unavailable, a timeout error names the server and session (and the last
+error when there was one). Local sessions keep using the local
+`session.select` queue.
+
 `setup` registers the `session_manager`, `jump_project`, `mark_session`,
 `marks_menu`, and `jump_mark` actions and binds, after the prefix:
 
@@ -126,9 +155,9 @@ server's macOS install location.
 | Command | Does | Prints |
 | --- | --- | --- |
 | `menu projects` / `menu delete` | Lists every preset, sorted by name; `menu delete` asks which preset to delete. | `{title, confirm, items}` for `rex.ui.pick` |
-| `menu active` / `menu close` / `menu save` | Lists running sessions; a repeated label shows the session ID as subtitle. | same |
+| `menu active` / `menu close` / `menu save` | Lists running sessions on the selected Rex server; a repeated label shows the session ID as subtitle. | same |
 | `menu marks` / `menu unmark` / `menu move` | Lists the marks in position order, each row showing the key reaching it when it has one (see [Marks](#marks)); `menu marks` ends with a `Move…` row once there are 2+ marks and an `Unmark…` row, `menu unmark` removes the chosen mark, and `menu move` chooses the mark to move. | `{title, confirm, items, unmark_id, move_id}` for `menu marks` (`unmark_id` and `move_id` are those rows' ids, never a mark's name); `{title, confirm, items}` for the others |
-| `jump PROJECT` | Reuses the session labelled exactly `PROJECT`, or creates it from the preset in one all-or-nothing `session.create`. Two sessions with that label is an error. | `{session_id, window_id?}` (`window_id` only for a new session) |
+| `jump PROJECT` | Reuses the session labelled exactly `PROJECT`, or creates it from the preset on the selected Rex server (the preset's own `server` overrides `--server`) in one all-or-nothing `session.create`. Two sessions with that label is an error. | `{session_id, window_id?, server?}` (`window_id` only for a new session; `server` only for a remote server) |
 | `kill SESSION_ID` | Destroys that session and every block in it, and removes every mark holding it. The marks file is read first, so a broken one destroys nothing. | nothing |
 | `save SESSION_ID` | Saves the session as a preset named after its label (see [Saving a session](#saving-a-session)). Writes nothing when that preset exists. | `{status, name, path}`; `status` is `created`, or `exists` plus an overwrite `menu` |
 | `save --overwrite NAME SESSION_ID` | Replaces the existing preset `NAME` in its own file. Refused if the session is no longer labelled `NAME`. | `{status, name, path}`; `status` is `overwritten`, or `created` when no preset exists |
@@ -138,7 +167,7 @@ server's macOS install location.
 | `unmark NAME` | Removes the mark `NAME`; the marks after it move up one position. | `{status, name, position}`; `status` is `removed` |
 | `move NAME` | Moves nothing: reports the mark's position and a menu of the positions it can move to (see [Marks](#marks)). | `{status, name, from, menu}`; `status` is `choose` |
 | `move --to N NAME` | Moves the mark `NAME` to position `N`; the marks between shift by one. A mark already at `N` leaves the file untouched. | `{status, name, from, to, key}`; `status` is `moved`, `key` (`q`, `w`, `e`, `r`) only when `N` is one of the first four positions |
-| `jump-mark --position N` / `jump-mark NAME` | Goes to the mark by its 1-based position (the `q`, `w`, `e`, `r` keys) or by name (the menu). | `{session_id, window_id?}` like `jump` |
+| `jump-mark --position N` / `jump-mark NAME` | Goes to the mark by its 1-based position (the `q`, `w`, `e`, `r` keys) or by name (the menu), checking and recreating its session on the preset's server when it has one, else the selected Rex server. | `{session_id, window_id?, server?}` like `jump` |
 | `init [--config-dir DIR] [--bin PATH] [--prefix KEY] [--force] [--stdout]` | Writes the Lua bridge into the Rex config, calling the binary at `PATH` or, by default, the path it runs from, then appends the require line to `init.lua` when it is missing (see [Set up Rex](#set-up-rex)). An existing bridge is replaced only when this command wrote it, unless `--force`; `--stdout` prints the bridge and writes nothing. A relative `PATH` is refused. | `{status, path, init_lua: {status, path}}`; `status` is `created`, `updated`, or `unchanged`, `init_lua.status` is `created`, `appended`, or `present`; with `--stdout`, the Lua source |
 
 `--sessions-dir DIR` (or `REX_SESSIONS_DIR`) picks the preset directory;
@@ -150,6 +179,16 @@ the default is `$XDG_CONFIG_HOME/rex/sessions`, else `~/.config/rex/sessions`.
 name: `jump` and `jump-mark` send it as the `shell` option of every tab in
 `session.create`, and `init` writes it into the `init.lua` require line. Unset,
 no `shell` is sent and Rex starts its own default shell, your login shell.
+`--server HOST` is the Rex server every API call talks to: `menu active`,
+`menu save`, `menu close`, `jump`, `jump-mark`, `kill`, `save`, and `mark` pass
+it to `rex` as `-S HOST` (with the exact host label, spaces included). Unset,
+all commands use the local Rex server with the same argv as before. Sessions
+live on the selected Rex server; presets and marks remain local files on this
+machine. Local-file commands (`menu projects`, `menu delete`, `menu marks`,
+`menu unmark`, `menu move`, `unmark`, `move`) ignore `--server`. A preset's own
+top-level `server` overrides `--server` for that preset in `jump` and
+`jump-mark`. `init --server HOST` writes the server into the `init.lua` require
+line.
 Errors go to stderr as `rex-session-manager: <message>` with exit status 1;
 an invalid command line is reported by clap with exit status 2.
 
@@ -160,18 +199,30 @@ One JSON file per project, read on every call:
 ```json
 {
   "name": "dotfiles",
+  "server": "THD MacBook Pro",
   "tabs": [
     { "cwd": "~/dotfiles", "run": "nvim" },
-    { "cwd": "~/dotfiles" }
+    { "cwd": "/srv/app", "run": "nvim", "host": "host:…" }
   ]
 }
 ```
 
 - `name` is required and unique across files; the file name is only for humans.
-- `tabs` is non-empty. `cwd` is required (a leading `~/` expands to `HOME`);
-  `run` is optional and is typed into the tab's shell. Each tab starts the shell
-  set by `--shell` / `REX_SHELL` (see [Set up Rex](#set-up-rex)); unset, Rex
-  starts its own default shell, your login shell, as a login shell.
+- `server` is optional: the Rex server host for this preset. When set, `jump`
+  and `jump-mark` use it for both `session.list` and `session.create`, even when
+  `--server` names a different server. Left out, the manager-wide `--server` (or
+  the local server) is used. An empty, null, or non-string `server` is refused,
+  naming the file. Local presets without `server` stay unchanged and are saved
+  without it.
+- `tabs` is non-empty. `cwd` is required; a leading `~/` expands to `HOME` for a
+  local tab, while a tab with `host` keeps its `cwd` literal. `run` is optional
+  and is typed into the tab's shell. `host` is optional: the exact Rex host
+  record ID from `rex hosts --json` (for example `host:<uuid>`) for a tab on
+  another host; `jump` sends it
+  as the layout block's `host`, and leaves it out for local tabs. An empty or
+  non-string `host` is refused, naming the tab. Each tab starts the shell set by
+  `--shell` / `REX_SHELL` (see [Set up Rex](#set-up-rex)); unset, Rex starts its
+  own default shell, your login shell, as a login shell.
 - Unknown keys, a non-object file, and duplicate names are errors that name the
   file. Only `*.json` (any case) is read; hidden files are skipped.
 
@@ -180,13 +231,23 @@ One JSON file per project, read on every call:
 `save` turns a running session into a preset that `jump` can recreate:
 
 - `name` is the session label; an unlabelled session is refused.
+- `server` is written as the exact `--server` value when `save` (or `mark`
+  saving a new preset) runs with `--server`, so `jump` recreates the session on
+  that Rex server. Without `--server` it is left out, keeping local presets
+  byte-identical to before; an overwrite writes the server the same way.
 - One tab per window that has a terminal pane, in tab order. A split tab keeps
   only its focused terminal pane; the other panes are not saved.
 - `cwd` is the directory the shell last reported (OSC 7), else the foreground
-  program's directory, written as `~/…` inside `HOME`.
+  program's directory. For a pane on the local server it is written as `~/…`
+  inside `HOME`; a pane on another host, or any pane saved from a remote
+  `--server`, keeps its absolute path, never contracted against the local
+  `HOME`.
+- `host` is preserved exactly for a pane on another Rex host and left out for a
+  local pane, so `jump` recreates the tab on that host.
 - `run` is the foreground program, omitted when that is the shell itself.
-  Rex reports only the program name, so its arguments come from `/bin/ps`;
-  a pane on another host keeps the bare name.
+  Rex reports only the program name, so a pane on the local server takes its
+  arguments from `/bin/ps`; a pane on another host, or any pane saved from a
+  remote `--server`, keeps the bare name without a local command-line lookup.
 - A new preset goes to `<name>.json` (characters other than letters, digits,
   `-`, `_`, `.` become `-`) and never replaces an existing file. An overwrite
   replaces the preset's current file in one rename, whatever its file name.
@@ -259,7 +320,8 @@ A short ordered list of presets, each one chord away. One file holds them all,
 | `save.rs` | `save`: reading a session's tabs into a preset. |
 | `delete.rs` | `delete`: finding a preset's file and removing it on confirmation. |
 | `marks.rs` | Marks: the `marks.json` store, `mark`/`unmark`, `move`, and `jump-mark`. |
-| `rex.rs` | `RexApi` and `SessionReader` traits and their `rex api call` implementation. |
+| `select.rs` | `select`: selecting a session through the target server's matching app client, with a 10-second timeout and retry. |
+| `rex.rs` | `RexApi`, `ClientApi`, and `SessionReader` traits and their `rex [-S HOST] api call` implementation. |
 
 `session.rs` depends on the `RexApi` trait, so its tests use an in-memory fake.
 `tests/cli.rs` runs the real binary against a fake `rex` (selected with
