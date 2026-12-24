@@ -144,8 +144,74 @@ function M.run(...)
   return decoded
 end
 
+-- Select through the existing Rex client connections without spawning three
+-- rex CLI processes. Returns true only when the target server's matching app
+-- client accepted `session.select`; false falls back to the binary, which
+-- polls and retries within its 10-second timeout for slow connections.
+local function select_remote_direct(server, client_id, session_id, window_id)
+  local available = false
+  for _, label in ipairs(rex.servers() or {}) do
+    if label == server then
+      available = true
+      break
+    end
+  end
+  if not available then
+    return false
+  end
+  local inspected = rex.call("client.inspect", { client_id = client_id })
+  if inspected == nil or inspected.client == nil or inspected.client.info == nil then
+    return false
+  end
+  local local_info = inspected.client.info
+  local remote = rex.server(server)
+  local listed = remote.call("client.list", {})
+  if listed == nil then
+    return false
+  end
+  local args = { session_id = session_id }
+  if window_id ~= nil and window_id ~= "" then
+    args.window_id = window_id
+  end
+  for _, candidate in ipairs(listed.clients or {}) do
+    local info = candidate.info or {}
+    local same_label = local_info.label == nil
+      or local_info.label == ""
+      or info.label == local_info.label
+    if candidate.connection_state == "connected"
+      and info.kind == local_info.kind
+      and info.platform == local_info.platform
+      and info.name == local_info.name
+      and same_label
+    then
+      local performed = remote.call("client.perform", {
+        client_id = candidate.client_id,
+        action = "session.select",
+        args = args,
+        timeout_ms = 1000,
+      })
+      if type(performed) == "table" and performed.performed_by ~= nil then
+        return true
+      end
+    end
+  end
+  return false
+end
+
 -- Select a remote session through the target server's matching app client.
+-- The direct Rex API path is the fast path; the binary handles a missing or
+-- slow connection with polling and its 10-second deadline.
 local function select_remote(server, client_id, session_id, window_id)
+  local ok, selected = pcall(
+    select_remote_direct,
+    server,
+    client_id,
+    session_id,
+    window_id
+  )
+  if ok and selected then
+    return
+  end
   if window_id ~= nil and window_id ~= "" then
     M.run(
       "select",

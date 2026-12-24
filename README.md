@@ -115,10 +115,12 @@ presets and marks stay in the local files on this machine.
 
 Selecting a session on a remote server uses the target server's connection for
 the same Rex app client, matched by the invoking app's kind, platform, name, and
-label. It waits up to 10 seconds for a slow remote connection to appear and
-accept `session.select`, retrying within that deadline; if the app connection
-is unavailable, a timeout error names the server and session (and the last
-error when there was one). Local sessions keep using the local
+label. When that connection is already available, the bridge performs
+`session.select` directly through Rex's Lua API, without spawning extra `rex`
+processes. A missing or slow connection falls back to the binary, which waits
+up to 10 seconds for the app connection and retries within that deadline; if the
+app connection is unavailable, a timeout error names the server and session
+(and the last error when there was one). Local sessions keep using the local
 `session.select` queue.
 
 Active, Close, Save, and Mark pickers aggregate sessions from the base Rex server
