@@ -9,7 +9,10 @@ use std::{borrow::Cow, collections::HashMap, path::Path};
 use clap::ValueEnum;
 use serde::Serialize;
 
-use crate::{preset::Presets, rex::Session};
+use crate::{
+    preset::Presets,
+    servers::{SessionEntry, SessionRef},
+};
 
 /// Every row of every menu uses this icon; change it here to restyle all of
 /// them, except the marks menus, which use [`MARK_ICON`].
@@ -165,34 +168,52 @@ pub fn project_items(presets: &Presets) -> Vec<PickItem> {
         .collect()
 }
 
-/// One row per running session, in server order.
+/// One row per running session across the aggregated hosts, in list order.
 ///
-/// Labels are neither unique nor stable, while the prompt needs unique ids, so
-/// the id is the session ID. A repeated label keeps its title and shows the ID
-/// as the subtitle, so duplicates stay distinguishable.
-pub fn session_items(sessions: &[Session]) -> Vec<PickItem> {
-    let sessions: Vec<_> = sessions
+/// Every row names its host in the subtitle, and a repeated session label adds
+/// the session ID so rows stay distinguishable. The id is the session
+/// reference: raw for the base server, encoded for another host.
+pub fn session_items(entries: &[SessionEntry]) -> Vec<PickItem> {
+    let entries: Vec<_> = entries
         .iter()
-        .filter(|session| !session.session_id.is_empty())
-        .map(|session| (session, safe_label(&session.label)))
+        .filter(|entry| !entry.session.session_id.is_empty())
+        .map(|entry| {
+            (
+                entry,
+                safe_label(&entry.session.label),
+                safe_label(&entry.host),
+            )
+        })
         .collect();
 
     let mut counts: HashMap<&str, usize> = HashMap::new();
-    for (_, label) in &sessions {
+    for (_, label, _) in &entries {
         *counts.entry(label).or_default() += 1;
     }
 
-    sessions
+    entries
         .iter()
-        .map(|(session, label)| PickItem {
-            id: session.session_id.clone(),
-            title: if label.is_empty() {
-                "(unlabelled)".to_owned()
+        .map(|(entry, label, host)| {
+            let id = SessionRef {
+                server: entry.server.clone(),
+                session_id: entry.session.session_id.clone(),
+            }
+            .encode();
+            let subtitle = if counts[label.as_str()] > 1 {
+                format!("{host} · {}", entry.session.session_id)
             } else {
-                label.clone()
-            },
-            subtitle: (counts[label.as_str()] > 1).then(|| session.session_id.clone()),
-            icon: ROW_ICON,
+                host.clone()
+            };
+            PickItem {
+                id,
+                title: if label.is_empty() {
+                    "(unlabelled)".to_owned()
+                } else {
+                    label.clone()
+                },
+                subtitle: Some(subtitle),
+                icon: ROW_ICON,
+            }
         })
         .collect()
 }
@@ -208,26 +229,37 @@ pub fn safe_label(label: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::preset::{Preset, Tab};
+    use crate::{
+        preset::{Preset, Tab},
+        rex::Session,
+        servers::SessionEntry,
+    };
     use serde_json::json;
 
-    fn session(id: &str, label: &str) -> Session {
-        Session {
-            session_id: id.into(),
-            label: label.into(),
+    fn entry(server: Option<&str>, host: &str, id: &str, label: &str) -> SessionEntry {
+        SessionEntry {
+            server: server.map(str::to_owned),
+            host: host.to_owned(),
+            session: Session {
+                session_id: id.into(),
+                label: label.into(),
+            },
         }
     }
 
     #[test]
     fn menu_serializes_to_the_pick_table() {
-        let menu = Menu::new(Mode::Close, session_items(&[session("session:1", "work")]));
+        let menu = Menu::new(
+            Mode::Close,
+            session_items(&[entry(None, "local", "session:1", "work")]),
+        );
 
         assert_eq!(
             serde_json::to_value(menu).unwrap(),
             json!({
                 "title": "Kill Session 💀",
                 "confirm": "Close Session",
-                "items": [{"id": "session:1", "title": "work", "icon": "code"}]
+                "items": [{"id": "session:1", "title": "work", "subtitle": "local", "icon": "code"}]
             })
         );
     }
@@ -237,12 +269,14 @@ mod tests {
         let tab = Tab {
             cwd: "/".into(),
             run: None,
+            host: None,
         };
         let presets = Presets::from([
             (
                 "notes".into(),
                 Preset {
                     name: "notes".into(),
+                    server: None,
                     tabs: vec![tab.clone()],
                 },
             ),
@@ -250,6 +284,7 @@ mod tests {
                 "dotfiles".into(),
                 Preset {
                     name: "dotfiles".into(),
+                    server: None,
                     tabs: vec![tab],
                 },
             ),
@@ -292,26 +327,88 @@ mod tests {
     }
 
     #[test]
-    fn repeated_labels_show_the_session_id() {
+    fn repeated_labels_show_the_host_and_session_id() {
         let items = session_items(&[
-            session("session:1", "work"),
-            session("session:2", "work"),
-            session("session:3", "notes"),
+            entry(None, "local", "session:1", "work"),
+            entry(None, "local", "session:2", "work"),
+            entry(None, "local", "session:3", "notes"),
         ]);
 
         let subtitles: Vec<_> = items.iter().map(|item| item.subtitle.as_deref()).collect();
-        assert_eq!(subtitles, [Some("session:1"), Some("session:2"), None]);
+        assert_eq!(
+            subtitles,
+            [
+                Some("local · session:1"),
+                Some("local · session:2"),
+                Some("local")
+            ]
+        );
     }
 
     #[test]
-    fn labels_are_sanitized_and_empty_ones_named() {
+    fn multiple_hosts_encode_remote_ids_and_label_every_row_with_its_host() {
         let items = session_items(&[
-            session("session:1", "a\tb\u{1b}c\u{85}é"),
-            session("session:2", ""),
-            session("", "skipped"),
+            entry(None, "local", "session:1", "work"),
+            entry(
+                Some("THD MacBook Pro"),
+                "THD MacBook Pro",
+                "session:2",
+                "work",
+            ),
+            entry(Some("Other"), "Other", "session:3", "notes"),
+            entry(None, "THD Global", "session:4", "global"),
+        ]);
+
+        assert_eq!(
+            items,
+            [
+                PickItem {
+                    id: "session:1".into(),
+                    title: "work".into(),
+                    subtitle: Some("local · session:1".into()),
+                    icon: ROW_ICON,
+                },
+                PickItem {
+                    id: "remote:544844204d6163426f6f6b2050726f:session:2".into(),
+                    title: "work".into(),
+                    subtitle: Some("THD MacBook Pro · session:2".into()),
+                    icon: ROW_ICON,
+                },
+                PickItem {
+                    id: "remote:4f74686572:session:3".into(),
+                    title: "notes".into(),
+                    subtitle: Some("Other".into()),
+                    icon: ROW_ICON,
+                },
+                PickItem {
+                    id: "session:4".into(),
+                    title: "global".into(),
+                    subtitle: Some("THD Global".into()),
+                    icon: ROW_ICON,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn labels_and_hosts_are_sanitized_and_empty_ones_named() {
+        let items = session_items(&[
+            entry(None, "local", "session:1", "a\tb\u{1b}c\u{85}é"),
+            entry(None, "local", "session:2", ""),
+            entry(None, "host\tx", "session:3", "notes"),
+            entry(None, "local", "", "skipped"),
         ]);
 
         let titles: Vec<_> = items.iter().map(|item| item.title.as_str()).collect();
-        assert_eq!(titles, ["a?b?c?é", "(unlabelled)"]);
+        assert_eq!(titles, ["a?b?c?é", "(unlabelled)", "notes"]);
+        let subtitles: Vec<_> = items.iter().map(|item| item.subtitle.as_deref()).collect();
+        assert_eq!(
+            subtitles,
+            [
+                Some("local"),
+                Some("local"),
+                Some("host?x")
+            ]
+        );
     }
 }

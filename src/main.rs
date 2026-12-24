@@ -14,6 +14,8 @@ mod menu;
 mod preset;
 mod rex;
 mod save;
+mod select;
+mod servers;
 mod session;
 
 use std::{
@@ -21,7 +23,7 @@ use std::{
     process::{ExitCode, Stdio},
 };
 
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use clap::{Parser, Subcommand};
 use serde::Serialize;
 
@@ -52,6 +54,13 @@ struct Cli {
     #[arg(long, env = "REX_SHELL", global = true, value_name = "SHELL")]
     shell: Option<String>,
 
+    /// The Rex server host to operate on, such as `THD MacBook Pro`. Every
+    /// Rex API call passes it as `-S HOST`; local-file commands ignore it,
+    /// and `init` writes it into the `init.lua` require line. A preset's own
+    /// top-level `server` overrides it for `jump` and `jump-mark`.
+    #[arg(long, global = true, value_name = "HOST")]
+    server: Option<String>,
+
     #[command(subcommand)]
     command: Command,
 }
@@ -76,8 +85,9 @@ enum Command {
     Kill { session_id: String },
     /// Save the running session SESSION_ID as a preset named after its label.
     ///
-    /// Each tab keeps its focused terminal pane: its working directory and the
-    /// program in its foreground, unless that is the shell. Prints
+    /// Each tab keeps its focused terminal pane: its working directory, its
+    /// remote host when the pane runs on another Rex host, and the program in
+    /// its foreground, unless that is the shell. Prints
     /// `{"status": "created"|"overwritten", "name": …, "path": …}`. When a preset
     /// of that name exists and --overwrite is absent, nothing is written and
     /// the status is `exists`, with a `menu` asking whether to overwrite it.
@@ -144,6 +154,23 @@ enum Command {
         position: Option<u64>,
         /// The mark's name, as the marks menu uses.
         name: Option<String>,
+    },
+    /// Select SESSION_ID through the matching app client on the target server.
+    ///
+    /// Internal command used by the Lua bridge for remote sessions and remote
+    /// active selection; prints nothing on success.
+    #[command(hide = true)]
+    Select {
+        /// The invoking app's client id on the local server.
+        #[arg(long, value_name = "ID")]
+        client_id: Option<String>,
+        /// The window to focus in a newly created session.
+        #[arg(long, value_name = "ID")]
+        window_id: Option<String>,
+        /// The Rex server hosting the session; defaults to `--server`.
+        #[arg(long, value_name = "HOST")]
+        target_server: Option<String>,
+        session_id: String,
     },
     /// Write the Lua bridge into the Rex config and make `init.lua` load it.
     ///
@@ -217,6 +244,10 @@ fn run(cli: Cli) -> Result<()> {
     };
     let home = std::env::home_dir();
     let shell = cli.shell.as_deref();
+    let server = cli.server.as_deref();
+    if let Some(server) = server {
+        ensure!(!server.is_empty(), "--server must be a non-empty host");
+    }
 
     match cli.command {
         Command::Init {
@@ -232,7 +263,7 @@ fn run(cli: Cli) -> Result<()> {
                 return Ok(());
             }
             let config = config_dir.map_or_else(preset::default_config_directory, Ok)?;
-            print_json(&bridge::install(&config, &binary, &prefix, shell, force)?)
+            print_json(&bridge::install(&config, &binary, &prefix, shell, server, force)?)
         }
         Command::Menu { mode: Mode::Marks } => print_json(&marks::menu(&load_marks()?)),
         Command::Menu { mode: Mode::Unmark } => print_json(&marks::unmark_menu(&load_marks()?)),
@@ -243,7 +274,7 @@ fn run(cli: Cli) -> Result<()> {
                     menu::project_items(&preset::load(&sessions_dir()?)?)
                 }
                 Mode::Active | Mode::Close | Mode::Save => {
-                    menu::session_items(&rex.list_sessions()?)
+                    menu::session_items(&servers::list_sessions_all(&rex, server)?)
                 }
                 Mode::Marks | Mode::Unmark | Mode::Move => unreachable!("handled above"),
             };
@@ -251,24 +282,31 @@ fn run(cli: Cli) -> Result<()> {
         }
         Command::Jump { project } => {
             let presets = preset::load(&sessions_dir()?)?;
-            print_json(&session::jump(&rex, &presets, &project, shell)?)
+            print_json(&session::jump(&rex, &presets, &project, shell, server)?)
         }
         Command::Kill { session_id } => {
+            let reference = servers::SessionRef::parse(&session_id)?;
+            let effective_server = reference.server.as_deref().or(server);
             let mut marks = lock_marks()?;
-            rex.destroy_session(&session_id)?;
-            marks.forget_session(&session_id)
+            rex.destroy_session(effective_server, &reference.session_id)?;
+            marks.forget_session(&reference.session_id)
         }
         Command::Save {
             overwrite,
             session_id,
-        } => print_json(&save::save(
-            &rex,
-            &sessions_dir()?,
-            &session_id,
-            overwrite.as_deref(),
-            home.as_deref(),
-            command_line,
-        )?),
+        } => {
+            let reference = servers::SessionRef::parse(&session_id)?;
+            let effective_server = reference.server.as_deref().or(server);
+            print_json(&save::save(
+                &rex,
+                effective_server,
+                &sessions_dir()?,
+                &reference.session_id,
+                overwrite.as_deref(),
+                home.as_deref(),
+                command_line,
+            )?)
+        }
         Command::Delete { confirmed, name } => {
             // Read and lock first, so a broken marks file deletes nothing.
             let mut marks = confirmed.then(lock_marks).transpose()?;
@@ -279,15 +317,45 @@ fn run(cli: Cli) -> Result<()> {
             print_json(&deleted)
         }
         Command::Mark { session_id } => {
+            let reference = servers::SessionRef::parse(&session_id)?;
             let mut marks = lock_marks()?;
-            print_json(&marks::mark(
+            let sessions_dir = sessions_dir()?;
+            let effective_server = reference.server.as_deref().or(server);
+            let marked = match marks::mark(
                 &rex,
+                effective_server,
                 &mut marks,
-                &sessions_dir()?,
-                &session_id,
+                &sessions_dir,
+                &reference.session_id,
                 home.as_deref(),
                 command_line,
-            )?)
+            ) {
+                Ok(marked) => marked,
+                Err(base_error) if reference.server.is_none() => {
+                    let hosts = servers::configured_hosts(&rex, server);
+                    if hosts.is_empty() {
+                        return Err(base_error);
+                    }
+                    let candidates: Vec<Option<&str>> = hosts
+                        .iter()
+                        .map(|host| host.target.as_deref())
+                        .collect();
+                    match marks::mark_servers(
+                        &rex,
+                        &candidates,
+                        &mut marks,
+                        &sessions_dir,
+                        &reference.session_id,
+                        home.as_deref(),
+                        &command_line,
+                    ) {
+                        Ok(marked) => marked,
+                        Err(_) => return Err(base_error),
+                    }
+                }
+                Err(error) => return Err(error),
+            };
+            print_json(&marked)
         }
         Command::Unmark { name } => print_json(&marks::unmark(&mut lock_marks()?, &name)?),
         Command::Move { to, name } => match to {
@@ -300,6 +368,34 @@ fn run(cli: Cli) -> Result<()> {
             )?),
             None => print_json(&marks::choose(&load_marks()?, &name)?),
         },
+        Command::Select {
+            client_id,
+            window_id,
+            target_server,
+            session_id,
+        } => {
+            let client_id = client_id.unwrap_or_default();
+            ensure!(!client_id.is_empty(), "select needs a non-empty --client-id");
+            if let Some(target_server) = target_server.as_deref() {
+                ensure!(
+                    !target_server.is_empty(),
+                    "--target-server must be a non-empty host"
+                );
+            }
+            let reference = servers::SessionRef::parse(&session_id)?;
+            let target_server = reference
+                .server
+                .as_deref()
+                .or(target_server.as_deref())
+                .or(server);
+            select::select(
+                &rex,
+                target_server,
+                &client_id,
+                &reference.session_id,
+                window_id.as_deref(),
+            )
+        }
         Command::JumpMark { position, name } => {
             let selector = match (position, name) {
                 (Some(position), _) => Selector::Position(usize::try_from(position)?),
@@ -314,6 +410,7 @@ fn run(cli: Cli) -> Result<()> {
                 &selector,
                 home.as_deref(),
                 shell,
+                server,
             )?)
         }
     }

@@ -20,7 +20,7 @@ use serde::Serialize;
 use crate::{
     menu::Menu,
     preset::{self, Preset, Tab},
-    rex::{ProcessView, SessionReader, SessionView, WindowView},
+    rex::{BlockView, ProcessView, SessionReader, SessionView, WindowView},
 };
 
 /// Block flavors under this prefix are terminals, which answer `pwd` and
@@ -52,18 +52,21 @@ pub enum Saved {
 /// Saves session `session_id` as a preset in `directory`.
 ///
 /// `overwrite` is the preset name the caller confirmed replacing, if any.
+/// `server` is the Rex server the session lives on; it is passed to every read
+/// and recorded in the preset when set, so `jump` returns to that server.
 ///
 /// `command_line` returns the full command line of a local process ID, since
 /// Rex reports only a program's name; `None` keeps the name alone.
 pub fn save(
     rex: &impl SessionReader,
+    server: Option<&str>,
     directory: &Path,
     session_id: &str,
     overwrite: Option<&str>,
     home: Option<&Path>,
     command_line: impl Fn(u32) -> Option<String>,
 ) -> Result<Saved> {
-    let view = rex.session_view(session_id)?;
+    let view = rex.session_view(server, session_id)?;
     let name = view.label.clone();
     if name.is_empty() {
         bail!("session {session_id} has no label; name it before saving");
@@ -82,8 +85,9 @@ pub fn save(
     }
 
     let preset = Preset {
-        tabs: tabs(rex, session_id, &view, home, &command_line)?,
+        tabs: tabs(rex, server, session_id, &view, home, &command_line)?,
         name,
+        server: server.map(str::to_owned),
     };
     let text = preset.to_file_text()?;
     let name = preset.name;
@@ -103,16 +107,20 @@ pub fn save(
 /// One preset tab per window that has a terminal pane, in tab order.
 fn tabs(
     rex: &impl SessionReader,
+    server: Option<&str>,
     session_id: &str,
     view: &SessionView,
     home: Option<&Path>,
     command_line: &impl Fn(u32) -> Option<String>,
 ) -> Result<Vec<Tab>> {
     let mut tabs = Vec::new();
-    for block_id in view.windows.iter().filter_map(terminal_block) {
+    for block in view.windows.iter().filter_map(terminal_block) {
         let number = tabs.len() + 1;
-        let pwd = rex.terminal_pwd(session_id, block_id)?.pwd;
-        let foreground = rex.terminal_process(session_id, block_id)?.foreground;
+        let remote = server.is_some() || block.host.is_some();
+        let pwd = rex.terminal_pwd(server, session_id, &block.block_id)?.pwd;
+        let foreground = rex
+            .terminal_process(server, session_id, &block.block_id)?
+            .foreground;
 
         let cwd = pwd
             .as_deref()
@@ -126,10 +134,15 @@ fn tabs(
                 )
             })?;
         tabs.push(Tab {
-            cwd: contract_home(&cwd, home),
+            cwd: if remote {
+                cwd
+            } else {
+                contract_home(&cwd, home)
+            },
             run: foreground
                 .as_ref()
-                .and_then(|process| run_of(process, command_line)),
+                .and_then(|process| run_of(process, remote, command_line)),
+            host: block.host.clone(),
         });
     }
     if tabs.is_empty() {
@@ -139,34 +152,42 @@ fn tabs(
 }
 
 /// The window's focused pane if it is a terminal, else its first terminal pane.
-fn terminal_block(window: &WindowView) -> Option<&str> {
-    let terminals: Vec<&str> = window
+fn terminal_block(window: &WindowView) -> Option<&BlockView> {
+    let terminals: Vec<&BlockView> = window
         .layers
         .iter()
         .flat_map(|layer| &layer.blocks)
         .filter(|block| block.flavor.starts_with(TERMINAL_FLAVOR_PREFIX))
-        .map(|block| block.block_id.as_str())
         .collect();
     window
         .focused_block_id
         .as_deref()
-        .filter(|focused| terminals.contains(focused))
+        .and_then(|focused| terminals.iter().copied().find(|block| block.block_id == focused))
         .or_else(|| terminals.first().copied())
 }
 
 /// What to type into the new tab's shell: the foreground program's full command
 /// line when `command_line` finds the same program, else its name. Nothing when
-/// the foreground is a shell.
-fn run_of(process: &ProcessView, command_line: &impl Fn(u32) -> Option<String>) -> Option<String> {
+/// the foreground is a shell. A remote pane keeps the bare name, since the
+/// local command line is not its own.
+fn run_of(
+    process: &ProcessView,
+    remote: bool,
+    command_line: &impl Fn(u32) -> Option<String>,
+) -> Option<String> {
     let name = process.name.trim_start_matches('-');
     if name.is_empty() || SHELLS.contains(&name) {
         return None;
     }
     let argv0 = process.argv0.as_deref().map(basename);
-    let full = process.pid.and_then(command_line).filter(|line| {
-        let program = line.split_whitespace().next().map(basename);
-        program.is_some() && (program == Some(name) || program == argv0)
-    });
+    let full = if remote {
+        None
+    } else {
+        process.pid.and_then(command_line).filter(|line| {
+            let program = line.split_whitespace().next().map(basename);
+            program.is_some() && (program == Some(name) || program == argv0)
+        })
+    };
     Some(full.unwrap_or_else(|| name.to_owned()))
 }
 
@@ -282,7 +303,11 @@ mod tests {
             ("bash", "bash"),
             ("", ""),
         ] {
-            assert_eq!(run_of(&process(name, Some(argv0)), &never), None, "{name}");
+            assert_eq!(
+                run_of(&process(name, Some(argv0)), false, &never),
+                None,
+                "{name}"
+            );
         }
     }
 
@@ -291,21 +316,32 @@ mod tests {
         let line = |text: &'static str| move |_: u32| Some(text.to_owned());
         let nvim = process("nvim", Some("nvim"));
         assert_eq!(
-            run_of(&nvim, &line("nvim src/main.rs")).as_deref(),
+            run_of(&nvim, false, &line("nvim src/main.rs")).as_deref(),
             Some("nvim src/main.rs")
         );
         assert_eq!(
-            run_of(&nvim, &line("/opt/homebrew/bin/nvim -R x")).as_deref(),
+            run_of(&nvim, false, &line("/opt/homebrew/bin/nvim -R x")).as_deref(),
             Some("/opt/homebrew/bin/nvim -R x")
         );
         // A different program at that PID (or a remote one) keeps the name.
-        assert_eq!(run_of(&nvim, &line("vim x")).as_deref(), Some("nvim"));
-        assert_eq!(run_of(&nvim, &line("")).as_deref(), Some("nvim"));
-        assert_eq!(run_of(&nvim, &|_| None).as_deref(), Some("nvim"));
+        assert_eq!(
+            run_of(&nvim, false, &line("vim x")).as_deref(),
+            Some("nvim")
+        );
+        assert_eq!(run_of(&nvim, false, &line("")).as_deref(), Some("nvim"));
+        assert_eq!(run_of(&nvim, false, &|_| None).as_deref(), Some("nvim"));
+        // A remote pane never asks the local command line lookup.
+        let remote_lookup = |_: u32| -> Option<String> {
+            panic!("a remote pane must not look up a local command line")
+        };
+        assert_eq!(
+            run_of(&nvim, true, &remote_lookup).as_deref(),
+            Some("nvim")
+        );
         // argv0 may differ from the executable name.
         let node = process("node", Some("tsx"));
         assert_eq!(
-            run_of(&node, &line("tsx watch")).as_deref(),
+            run_of(&node, false, &line("tsx watch")).as_deref(),
             Some("tsx watch")
         );
     }
@@ -317,5 +353,165 @@ mod tests {
         assert_eq!(file_name("..hidden"), "hidden.json");
         assert_eq!(file_name("..."), "session.json");
         assert_eq!(file_name("ñandú_1.2"), "ñandú_1.2.json");
+    }
+
+    struct FakeReader {
+        view: &'static str,
+        pwd: &'static str,
+        process: &'static str,
+    }
+
+    impl SessionReader for FakeReader {
+        fn session_view(&self, _: Option<&str>, _: &str) -> Result<SessionView> {
+            Ok(serde_json::from_str(self.view)?)
+        }
+
+        fn terminal_pwd(
+            &self,
+            _: Option<&str>,
+            _: &str,
+            _: &str,
+        ) -> Result<crate::rex::TerminalPwd> {
+            Ok(serde_json::from_str(self.pwd)?)
+        }
+
+        fn terminal_process(
+            &self,
+            _: Option<&str>,
+            _: &str,
+            _: &str,
+        ) -> Result<crate::rex::TerminalProcess> {
+            Ok(serde_json::from_str(self.process)?)
+        }
+    }
+
+    fn remote_reader(process: &'static str) -> FakeReader {
+        FakeReader {
+            view: r#"{"session_id":"session:1","label":"remote","windows":[{"window_id":"window:1","focused_block_id":"block:a","layers":[{"blocks":[{"block_id":"block:a","flavor":"com.superlogical.terminal.shell","host":"host:abc"}]}]}]}"#,
+            pwd: r#"{"pwd":"file://remote/Users/me/code/app"}"#,
+            process,
+        }
+    }
+
+    #[test]
+    fn saves_a_local_block_on_a_remote_server_as_remote() {
+        let dir = tempfile::tempdir().unwrap();
+        let rex = FakeReader {
+            view: r#"{"session_id":"session:1","label":"remote","windows":[{"window_id":"window:1","focused_block_id":"block:a","layers":[{"blocks":[{"block_id":"block:a","flavor":"com.superlogical.terminal.shell"}]}]}]}"#,
+            pwd: r#"{"pwd":"file://remote/srv/app"}"#,
+            process: r#"{"foreground":{"pid":7,"name":"nvim","argv0":"nvim"}}"#,
+        };
+
+        save(
+            &rex,
+            Some("THD MacBook Pro"),
+            dir.path(),
+            "session:1",
+            None,
+            Some(Path::new("/Users/me")),
+            |_| panic!("a remote server must not read the local process table"),
+        )
+        .unwrap();
+
+        let text = std::fs::read_to_string(dir.path().join("remote.json")).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(value["server"], "THD MacBook Pro");
+        assert_eq!(value["tabs"][0]["cwd"], "/srv/app");
+        assert_eq!(value["tabs"][0]["run"], "nvim");
+    }
+
+    #[test]
+    fn saves_a_remote_block_with_its_host_and_absolute_cwd() {
+        let dir = tempfile::tempdir().unwrap();
+        let rex = remote_reader(
+            r#"{"foreground":{"pid":7,"name":"nvim","argv0":"nvim"}}"#,
+        );
+
+        let saved = save(
+            &rex,
+            None,
+            dir.path(),
+            "session:1",
+            None,
+            Some(Path::new("/Users/me")),
+            |_| None,
+        )
+        .unwrap();
+
+        assert!(matches!(saved, Saved::Created { .. }));
+        let text = std::fs::read_to_string(dir.path().join("remote.json")).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(value["tabs"][0]["host"], "host:abc");
+        assert_eq!(value["tabs"][0]["cwd"], "/Users/me/code/app");
+        assert_eq!(value["tabs"][0]["run"], "nvim");
+    }
+
+    #[test]
+    fn a_remote_run_keeps_its_name_without_the_local_command_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let calls = std::cell::Cell::new(0);
+        let rex = remote_reader(
+            r#"{"foreground":{"pid":7,"name":"nvim","argv0":"nvim"}}"#,
+        );
+
+        let saved = save(
+            &rex,
+            None,
+            dir.path(),
+            "session:1",
+            None,
+            Some(Path::new("/Users/me")),
+            |_| {
+                calls.set(calls.get() + 1);
+                Some("nvim src/main.rs".into())
+            },
+        )
+        .unwrap();
+
+        assert!(matches!(saved, Saved::Created { .. }));
+        let text = std::fs::read_to_string(dir.path().join("remote.json")).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(value["tabs"][0]["run"], "nvim");
+        assert_eq!(calls.get(), 0);
+    }
+
+    #[test]
+    fn save_records_the_server_only_when_given() {
+        let dir = tempfile::tempdir().unwrap();
+        let rex = remote_reader(
+            r#"{"foreground":{"pid":7,"name":"nvim","argv0":"nvim"}}"#,
+        );
+
+        save(
+            &rex,
+            Some("THD MacBook Pro"),
+            dir.path(),
+            "session:1",
+            None,
+            Some(Path::new("/Users/me")),
+            |_| None,
+        )
+        .unwrap();
+        let text = std::fs::read_to_string(dir.path().join("remote.json")).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(value["server"], "THD MacBook Pro");
+
+        let local = tempfile::tempdir().unwrap();
+        let rex = remote_reader(
+            r#"{"foreground":{"pid":7,"name":"nvim","argv0":"nvim"}}"#,
+        );
+        save(
+            &rex,
+            None,
+            local.path(),
+            "session:1",
+            None,
+            Some(Path::new("/Users/me")),
+            |_| None,
+        )
+        .unwrap();
+        let text = std::fs::read_to_string(local.path().join("remote.json")).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert!(value.get("server").is_none(), "{text}");
     }
 }

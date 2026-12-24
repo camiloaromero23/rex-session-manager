@@ -3,18 +3,21 @@
 //! ```json
 //! {
 //!   "name": "dotfiles",
+//!   "server": "THD MacBook Pro",
 //!   "tabs": [
 //!     { "cwd": "~/dotfiles", "run": "nvim" },
-//!     { "cwd": "~/dotfiles" }
+//!     { "cwd": "~/code", "host": "host:…" }
 //!   ]
 //! }
 //! ```
 //!
 //! `name` is required and unique across files; the file name is only for
-//! humans. `tabs` is non-empty; each tab needs a `cwd` and may name a program to
-//! `run`. Unknown keys are rejected, so a typo such as `command` for `run` fails
-//! loudly instead of being ignored. The directory is read on every call, so a
-//! preset change takes effect on the next menu or jump.
+//! humans. `server` is an optional Rex server host for this preset, overriding
+//! the manager-wide `--server`. `tabs` is non-empty; each tab needs a `cwd` and
+//! may name a program to `run` and a Rex `host` for a remote pane. Unknown keys
+//! are rejected, so a typo such as `command` for `run` fails loudly instead of
+//! being ignored. The directory is read on every call, so a preset change takes
+//! effect on the next menu or jump.
 //!
 //! `save` writes presets back: a new file never replaces an existing one, and a
 //! replacement is written beside its target and renamed over it, so a reader
@@ -38,6 +41,8 @@ pub type Presets = BTreeMap<String, Preset>;
 #[serde(deny_unknown_fields)]
 pub struct Preset {
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server: Option<String>,
     pub tabs: Vec<Tab>,
 }
 
@@ -47,6 +52,8 @@ pub struct Tab {
     pub cwd: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
 }
 
 impl Preset {
@@ -56,6 +63,23 @@ impl Preset {
         // only ever an object.
         let value: serde_json::Value = serde_json::from_str(text)?;
         ensure!(value.is_object(), "the file must contain a JSON object");
+        if let Some(server) = value.get("server") {
+            ensure!(
+                server.as_str().is_some_and(|server| !server.is_empty()),
+                r#"has a "server" that is not a non-empty string"#
+            );
+        }
+        if let Some(tabs) = value.get("tabs").and_then(serde_json::Value::as_array) {
+            for (index, tab) in tabs.iter().enumerate() {
+                if let Some(host) = tab.as_object().and_then(|tab| tab.get("host")) {
+                    ensure!(
+                        host.as_str().is_some_and(|host| !host.is_empty()),
+                        r#"tab {} has a "host" that is not a non-empty string"#,
+                        index + 1
+                    );
+                }
+            }
+        }
         let preset: Self = serde_json::from_value(value)?;
         preset.validate()?;
         Ok(preset)
@@ -72,6 +96,10 @@ impl Preset {
 
     fn validate(&self) -> Result<()> {
         ensure!(!self.name.is_empty(), r#"needs a non-empty string "name""#);
+        ensure!(
+            self.server.as_deref() != Some(""),
+            r#"has a "server" that is not a non-empty string"#
+        );
         ensure!(!self.tabs.is_empty(), "needs at least one tab");
         for (index, tab) in self.tabs.iter().enumerate() {
             let number = index + 1;
@@ -82,6 +110,10 @@ impl Preset {
             ensure!(
                 tab.run.as_deref() != Some(""),
                 r#"tab {number} has a "run" that is not a non-empty string"#
+            );
+            ensure!(
+                tab.host.as_deref() != Some(""),
+                r#"tab {number} has a "host" that is not a non-empty string"#
             );
         }
         Ok(())
@@ -288,6 +320,38 @@ mod tests {
     }
 
     #[test]
+    fn parses_and_round_trips_an_optional_host() {
+        let preset = Preset::parse(
+            r#"{"name":"remote","tabs":[{"cwd":"/srv/app","host":"host:abc","run":"nvim"},{"cwd":"~/local"}]}"#,
+        )
+        .unwrap();
+
+        let text = preset.to_file_text().unwrap();
+        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(value["tabs"][0]["host"], "host:abc");
+        assert!(value["tabs"][1].get("host").is_none(), "{text}");
+        assert_eq!(Preset::parse(&text).unwrap(), preset);
+    }
+
+    #[test]
+    fn parses_and_round_trips_an_optional_server() {
+        let preset = Preset::parse(
+            r#"{"name":"remote","server":"THD MacBook Pro","tabs":[{"cwd":"~/work"}]}"#,
+        )
+        .unwrap();
+
+        assert_eq!(preset.server.as_deref(), Some("THD MacBook Pro"));
+        let text = preset.to_file_text().unwrap();
+        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(value["server"], "THD MacBook Pro");
+        assert_eq!(Preset::parse(&text).unwrap(), preset);
+
+        let local = Preset::parse(r#"{"name":"local","tabs":[{"cwd":"/"}]}"#).unwrap();
+        let text = local.to_file_text().unwrap();
+        assert!(!text.contains("\"server\""), "{text}");
+    }
+
+    #[test]
     fn rejects_invalid_presets() {
         let cases = [
             (r#"{"tabs": [{"cwd": "/"}]}"#, "missing field `name`"),
@@ -307,6 +371,30 @@ mod tests {
             (
                 r#"{"name": "x", "tabs": [{"cwd": "/"}, {"cwd": "/", "run": ""}]}"#,
                 r#"tab 2 has a "run" that is not a non-empty string"#,
+            ),
+            (
+                r#"{"name": "x", "tabs": [{"cwd": "/", "host": ""}]}"#,
+                r#"tab 1 has a "host" that is not a non-empty string"#,
+            ),
+            (
+                r#"{"name": "x", "tabs": [{"cwd": "/"}, {"cwd": "/", "host": 7}]}"#,
+                r#"tab 2 has a "host" that is not a non-empty string"#,
+            ),
+            (
+                r#"{"name": "x", "tabs": [{"cwd": "/", "host": null}]}"#,
+                r#"tab 1 has a "host" that is not a non-empty string"#,
+            ),
+            (
+                r#"{"name": "x", "server": "", "tabs": [{"cwd": "/"}]}"#,
+                r#"has a "server" that is not a non-empty string"#,
+            ),
+            (
+                r#"{"name": "x", "server": null, "tabs": [{"cwd": "/"}]}"#,
+                r#"has a "server" that is not a non-empty string"#,
+            ),
+            (
+                r#"{"name": "x", "server": 7, "tabs": [{"cwd": "/"}]}"#,
+                r#"has a "server" that is not a non-empty string"#,
             ),
             (
                 r#"{"name": "x", "tabs": [{"cwd": "/", "command": "nvim"}]}"#,

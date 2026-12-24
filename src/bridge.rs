@@ -69,6 +69,7 @@ pub fn install(
     binary: &Path,
     prefix: &str,
     shell: Option<&str>,
+    server: Option<&str>,
     force: bool,
 ) -> Result<Report> {
     let text = module(binary)?;
@@ -76,7 +77,7 @@ pub fn install(
     let init_path = config.join(INIT_FILE);
 
     let bridge = plan_bridge(&bridge_path, &text, force)?;
-    let init_lua = plan_init(&init_path, &require_line(prefix, shell))?;
+    let init_lua = plan_init(&init_path, &require_line(prefix, shell, server))?;
 
     // Writes come last: the bridge was accepted and init.lua read by now.
     fs::create_dir_all(config).with_context(|| format!("cannot create {}", config.display()))?;
@@ -210,12 +211,21 @@ fn requires_bridge(line: &str) -> bool {
     false
 }
 
-/// The line `init.lua` gets: `setup` with the prefix, and the shell when one
-/// is set.
-fn require_line(prefix: &str, shell: Option<&str>) -> String {
-    let options = shell.map_or_else(String::new, |shell| {
-        format!(", {{ shell = {} }}", lua_string(shell))
-    });
+/// The line `init.lua` gets: `setup` with the prefix, and the shell and/or
+/// server when set.
+fn require_line(prefix: &str, shell: Option<&str>, server: Option<&str>) -> String {
+    let mut options = Vec::new();
+    if let Some(shell) = shell {
+        options.push(format!("shell = {}", lua_string(shell)));
+    }
+    if let Some(server) = server {
+        options.push(format!("server = {}", lua_string(server)));
+    }
+    let options = if options.is_empty() {
+        String::new()
+    } else {
+        format!(", {{ {} }}", options.join(", "))
+    };
     format!(
         "require(\"{MODULE}\").setup({}{options})",
         lua_string(prefix)
@@ -266,14 +276,44 @@ mod tests {
     #[test]
     fn the_require_line_names_the_prefix_and_the_shell() {
         assert_eq!(
-            require_line("ctrl+a", None),
+            require_line("ctrl+a", None, None),
             "require(\"rex_session_manager\").setup(\"ctrl+a\")"
         );
         assert_eq!(
-            require_line("ctrl+b", Some("/opt/homebrew/bin/fish")),
+            require_line("ctrl+b", Some("/opt/homebrew/bin/fish"), None),
             "require(\"rex_session_manager\").setup(\"ctrl+b\", \
              { shell = \"/opt/homebrew/bin/fish\" })"
         );
+    }
+
+    #[test]
+    fn the_require_line_combines_the_shell_and_server_options() {
+        assert_eq!(
+            require_line("ctrl+a", None, Some("THD MacBook Pro")),
+            "require(\"rex_session_manager\").setup(\"ctrl+a\", \
+             { server = \"THD MacBook Pro\" })"
+        );
+        assert_eq!(
+            require_line(
+                "ctrl+b",
+                Some("/opt/homebrew/bin/fish"),
+                Some("THD MacBook Pro")
+            ),
+            "require(\"rex_session_manager\").setup(\"ctrl+b\", \
+             { shell = \"/opt/homebrew/bin/fish\", server = \"THD MacBook Pro\" })"
+        );
+    }
+
+    #[test]
+    fn the_template_exposes_and_validates_the_server_option() {
+        for expected in [
+            "M.SERVER = nil",
+            "M.SERVER = options.server",
+            "\"--server\"",
+            "setup: server must be a non-empty string",
+        ] {
+            assert!(TEMPLATE.contains(expected), "missing {expected}");
+        }
     }
 
     #[test]
