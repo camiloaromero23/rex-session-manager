@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 /// Rex host when set, or the local server when `None`.
 pub trait RexApi {
     fn list_sessions(&self, server: Option<&str>) -> Result<Vec<Session>>;
+    fn list_hosts(&self, server: Option<&str>) -> Result<Vec<Host>>;
     fn create_session(
         &self,
         server: Option<&str>,
@@ -137,6 +138,14 @@ pub struct Session {
     pub label: String,
 }
 
+/// One configured Rex host, as listed by `hosts.list`. Only the label is
+/// needed: it is the exact `-S HOST` target and the label shown in menus.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Host {
+    #[serde(default)]
+    pub label: String,
+}
+
 /// Input for `session.create`: the session and its windows in one
 /// all-or-nothing call.
 #[derive(Debug, PartialEq, Serialize)]
@@ -199,6 +208,12 @@ pub struct CreatedWindow {
 struct SessionList {
     #[serde(default)]
     sessions: Vec<Session>,
+}
+
+#[derive(Deserialize)]
+struct HostList {
+    #[serde(default)]
+    hosts: Vec<Host>,
 }
 
 /// Identity of a Rex client, as reported by `client.inspect` and
@@ -426,6 +441,11 @@ impl RexApi for RexCli {
         let list: SessionList =
             self.call(server, "session.list", &serde_json::Map::new())?;
         Ok(list.sessions)
+    }
+
+    fn list_hosts(&self, server: Option<&str>) -> Result<Vec<Host>> {
+        let list: HostList = self.call(server, "hosts.list", &serde_json::Map::new())?;
+        Ok(list.hosts)
     }
 
     fn create_session(

@@ -15,6 +15,7 @@ mod preset;
 mod rex;
 mod save;
 mod select;
+mod servers;
 mod session;
 
 use std::{
@@ -273,7 +274,7 @@ fn run(cli: Cli) -> Result<()> {
                     menu::project_items(&preset::load(&sessions_dir()?)?)
                 }
                 Mode::Active | Mode::Close | Mode::Save => {
-                    menu::session_items(&rex.list_sessions(server)?)
+                    menu::session_items(&servers::list_sessions_all(&rex, server)?)
                 }
                 Mode::Marks | Mode::Unmark | Mode::Move => unreachable!("handled above"),
             };
@@ -284,22 +285,28 @@ fn run(cli: Cli) -> Result<()> {
             print_json(&session::jump(&rex, &presets, &project, shell, server)?)
         }
         Command::Kill { session_id } => {
+            let reference = servers::SessionRef::parse(&session_id)?;
+            let effective_server = reference.server.as_deref().or(server);
             let mut marks = lock_marks()?;
-            rex.destroy_session(server, &session_id)?;
-            marks.forget_session(&session_id)
+            rex.destroy_session(effective_server, &reference.session_id)?;
+            marks.forget_session(&reference.session_id)
         }
         Command::Save {
             overwrite,
             session_id,
-        } => print_json(&save::save(
-            &rex,
-            server,
-            &sessions_dir()?,
-            &session_id,
-            overwrite.as_deref(),
-            home.as_deref(),
-            command_line,
-        )?),
+        } => {
+            let reference = servers::SessionRef::parse(&session_id)?;
+            let effective_server = reference.server.as_deref().or(server);
+            print_json(&save::save(
+                &rex,
+                effective_server,
+                &sessions_dir()?,
+                &reference.session_id,
+                overwrite.as_deref(),
+                home.as_deref(),
+                command_line,
+            )?)
+        }
         Command::Delete { confirmed, name } => {
             // Read and lock first, so a broken marks file deletes nothing.
             let mut marks = confirmed.then(lock_marks).transpose()?;
@@ -310,16 +317,45 @@ fn run(cli: Cli) -> Result<()> {
             print_json(&deleted)
         }
         Command::Mark { session_id } => {
+            let reference = servers::SessionRef::parse(&session_id)?;
             let mut marks = lock_marks()?;
-            print_json(&marks::mark(
+            let sessions_dir = sessions_dir()?;
+            let effective_server = reference.server.as_deref().or(server);
+            let marked = match marks::mark(
                 &rex,
-                server,
+                effective_server,
                 &mut marks,
-                &sessions_dir()?,
-                &session_id,
+                &sessions_dir,
+                &reference.session_id,
                 home.as_deref(),
                 command_line,
-            )?)
+            ) {
+                Ok(marked) => marked,
+                Err(base_error) if reference.server.is_none() => {
+                    let hosts = servers::configured_hosts(&rex, server);
+                    if hosts.is_empty() {
+                        return Err(base_error);
+                    }
+                    let candidates: Vec<Option<&str>> = hosts
+                        .iter()
+                        .map(|host| host.target.as_deref())
+                        .collect();
+                    match marks::mark_servers(
+                        &rex,
+                        &candidates,
+                        &mut marks,
+                        &sessions_dir,
+                        &reference.session_id,
+                        home.as_deref(),
+                        &command_line,
+                    ) {
+                        Ok(marked) => marked,
+                        Err(_) => return Err(base_error),
+                    }
+                }
+                Err(error) => return Err(error),
+            };
+            print_json(&marked)
         }
         Command::Unmark { name } => print_json(&marks::unmark(&mut lock_marks()?, &name)?),
         Command::Move { to, name } => match to {
@@ -340,18 +376,23 @@ fn run(cli: Cli) -> Result<()> {
         } => {
             let client_id = client_id.unwrap_or_default();
             ensure!(!client_id.is_empty(), "select needs a non-empty --client-id");
-            let target_server = target_server.as_deref().or(server);
-            if let Some(target_server) = target_server {
+            if let Some(target_server) = target_server.as_deref() {
                 ensure!(
                     !target_server.is_empty(),
                     "--target-server must be a non-empty host"
                 );
             }
+            let reference = servers::SessionRef::parse(&session_id)?;
+            let target_server = reference
+                .server
+                .as_deref()
+                .or(target_server.as_deref())
+                .or(server);
             select::select(
                 &rex,
                 target_server,
                 &client_id,
-                &session_id,
+                &reference.session_id,
                 window_id.as_deref(),
             )
         }

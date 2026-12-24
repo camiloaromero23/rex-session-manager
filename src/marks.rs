@@ -62,6 +62,9 @@ pub struct Mark {
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
+    /// The Rex server the marked session lives on; omitted for local marks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize, Serialize)]
@@ -208,6 +211,17 @@ fn parse(text: &str) -> Result<Vec<Mark>> {
     // Serde would also accept a positional array for a struct.
     let value: serde_json::Value = serde_json::from_str(text)?;
     ensure!(value.is_object(), "the file must contain a JSON object");
+    if let Some(marks) = value.get("marks").and_then(serde_json::Value::as_array) {
+        for (index, mark) in marks.iter().enumerate() {
+            if let Some(server) = mark.as_object().and_then(|mark| mark.get("server")) {
+                ensure!(
+                    server.as_str().is_some_and(|server| !server.is_empty()),
+                    r#"mark {} has a "server" that is not a non-empty string"#,
+                    index + 1
+                );
+            }
+        }
+    }
     let file: MarksFile = serde_json::from_value(value)?;
     for (index, mark) in file.marks.iter().enumerate() {
         let number = index + 1;
@@ -321,27 +335,75 @@ pub fn mark(
     home: Option<&Path>,
     command_line: impl Fn(u32) -> Option<String>,
 ) -> Result<Marked> {
-    let (name, saved) =
-        match save::save(rex, server, sessions_dir, session_id, None, home, command_line)? {
-        Saved::Created { name, .. } => (name, true),
-        Saved::Exists { name, .. } => (name, false),
-        Saved::Overwritten { .. } => unreachable!("save without --overwrite never overwrites"),
+    mark_servers(
+        rex,
+        &[server],
+        marks,
+        sessions_dir,
+        session_id,
+        home,
+        &command_line,
+    )
+}
+
+/// Marks `session_id`, trying each server in order until `save` succeeds on
+/// one, then records that server in the mark.
+pub fn mark_servers(
+    rex: &impl SessionReader,
+    servers: &[Option<&str>],
+    marks: &mut Marks,
+    sessions_dir: &Path,
+    session_id: &str,
+    home: Option<&Path>,
+    command_line: &impl Fn(u32) -> Option<String>,
+) -> Result<Marked> {
+    let mut first_error = None;
+    let mut saved = None;
+    for &server in servers {
+        match save::save(rex, server, sessions_dir, session_id, None, home, command_line) {
+            Ok(Saved::Created { name, .. }) => {
+                saved = Some((name, true, server));
+                break;
+            }
+            Ok(Saved::Exists { name, .. }) => {
+                saved = Some((name, false, server));
+                break;
+            }
+            Ok(Saved::Overwritten { .. }) => {
+                unreachable!("save without --overwrite never overwrites")
+            }
+            Err(error) => {
+                if first_error.is_none() {
+                    first_error = Some(error);
+                }
+            }
+        }
+    }
+    let Some((name, saved, server)) = saved else {
+        return Err(first_error.unwrap_or_else(|| anyhow::anyhow!("mark needs at least one server")));
     };
     let session_id = Some(session_id.to_owned());
+    let mark_server = server.map(str::to_owned);
+    let before = marks.marks.clone();
     let (status, index) = match marks.index_of(&name) {
         Ok(index) => {
             marks.marks[index].session_id = session_id;
+            marks.marks[index].server = mark_server;
             (MarkStatus::Updated, index)
         }
         Err(_) => {
             marks.marks.push(Mark {
                 name: name.clone(),
                 session_id,
+                server: mark_server,
             });
             (MarkStatus::Added, marks.marks.len() - 1)
         }
     };
-    marks.store()?;
+    if let Err(error) = marks.store() {
+        marks.marks = before;
+        return Err(error);
+    }
     Ok(Marked {
         status,
         name,
@@ -472,40 +534,48 @@ pub fn jump(
     let preset = preset::get(sessions_dir, &mark.name)?;
     let server = preset
         .as_ref()
-        .map_or(server, |preset| session::effective_server(preset, server));
+        .and_then(|preset| preset.server.as_deref())
+        .or(mark.server.as_deref())
+        .or(server);
     let sessions = rex.list_sessions(server)?;
+    let target_server = server.map(str::to_owned);
 
     let recorded = mark.session_id.as_deref().filter(|id| {
         sessions
             .iter()
             .any(|session| session.session_id == *id && session.label == mark.name)
     });
-    if let Some(id) = recorded {
-        return Ok(Target {
+    let target = if let Some(id) = recorded {
+        Target {
             session_id: id.to_owned(),
             window_id: None,
-            server: server.map(str::to_owned),
-        });
-    }
-
-    let target = match session::labelled(&sessions, &mark.name)? {
-        Some(session) => Target {
-            session_id: session.session_id.clone(),
-            window_id: None,
-            server: server.map(str::to_owned),
-        },
-        None => {
-            let Some(preset) = &preset else {
-                bail!(
-                    "mark {} has no running session and no preset; unmark it",
-                    mark.name
-                );
-            };
-            session::create(rex, preset, home, shell, server)?
+            server: target_server.clone(),
+        }
+    } else {
+        match session::labelled(&sessions, &mark.name)? {
+            Some(session) => Target {
+                session_id: session.session_id.clone(),
+                window_id: None,
+                server: target_server.clone(),
+            },
+            None => {
+                let Some(preset) = &preset else {
+                    bail!(
+                        "mark {} has no running session and no preset; unmark it",
+                        mark.name
+                    );
+                };
+                session::create(rex, preset, home, shell, server)?
+            }
         }
     };
-    marks.marks[index].session_id = Some(target.session_id.clone());
-    marks.store()?;
+    let changed = marks.marks[index].session_id.as_deref() != Some(target.session_id.as_str())
+        || marks.marks[index].server != target_server;
+    if changed {
+        marks.marks[index].session_id = Some(target.session_id.clone());
+        marks.marks[index].server = target_server;
+        marks.store()?;
+    }
     Ok(target)
 }
 
@@ -523,6 +593,10 @@ mod tests {
     }
 
     impl RexApi for FakeRex {
+        fn list_hosts(&self, _: Option<&str>) -> Result<Vec<crate::rex::Host>> {
+            Ok(Vec::new())
+        }
+
         fn list_sessions(&self, server: Option<&str>) -> Result<Vec<crate::rex::Session>> {
             self.listed_servers
                 .borrow_mut()
@@ -573,6 +647,7 @@ mod tests {
             vec![Mark {
                 name: "dotfiles".into(),
                 session_id: Some("session:gone".into()),
+                server: None,
             }],
         );
 
@@ -611,6 +686,7 @@ mod tests {
             vec![Mark {
                 name: "notes".into(),
                 session_id: Some("session:gone".into()),
+                server: None,
             }],
         );
         let target = jump(
@@ -637,6 +713,7 @@ mod tests {
     #[test]
     fn jump_carries_the_effective_server_on_recorded_and_labelled_sessions() {
         let dir = tempfile::tempdir().unwrap();
+        let marks_dir = tempfile::tempdir().unwrap();
         std::fs::write(
             dir.path().join("d.json"),
             r#"{"name":"dotfiles","server":"THD Preset","tabs":[{"cwd":"/d"}]}"#,
@@ -650,10 +727,11 @@ mod tests {
             ..FakeRex::default()
         };
         let mut marks = marks_with(
-            dir.path(),
+            marks_dir.path(),
             vec![Mark {
                 name: "dotfiles".into(),
                 session_id: Some("session:1".into()),
+                server: None,
             }],
         );
 
@@ -680,10 +758,11 @@ mod tests {
             ..FakeRex::default()
         };
         let mut marks = marks_with(
-            dir.path(),
+            marks_dir.path(),
             vec![Mark {
                 name: "ghost".into(),
                 session_id: Some("session:gone".into()),
+                server: None,
             }],
         );
         let target = jump(
@@ -710,6 +789,7 @@ mod tests {
             vec![Mark {
                 name: "ghost".into(),
                 session_id: Some("session:9".into()),
+                server: None,
             }],
         );
 
@@ -742,6 +822,7 @@ mod tests {
             marks: vec![Mark {
                 name: "notes".into(),
                 session_id: None,
+                server: None,
             }],
             _lock: None,
         };
@@ -764,4 +845,266 @@ mod tests {
             [Some("q"), Some("w"), Some("e"), Some("r"), None, None]
         );
     }
+
+    #[test]
+    fn parses_and_round_trips_an_optional_mark_server() {
+        let marks = parse(
+            r#"{"marks":[{"name":"a","session_id":"session:1","server":"THD Remote"},{"name":"b"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(marks[0].server.as_deref(), Some("THD Remote"));
+        assert_eq!(marks[1].server, None);
+
+        let file = MarksFile {
+            marks: vec![
+                Mark {
+                    name: "a".into(),
+                    session_id: Some("session:1".into()),
+                    server: Some("THD Remote".into()),
+                },
+                Mark {
+                    name: "b".into(),
+                    session_id: None,
+                    server: None,
+                },
+            ],
+        };
+        let text = serde_json::to_string(&file).unwrap();
+        assert!(text.contains(r#""server":"THD Remote""#), "{text}");
+        assert_eq!(text.matches("\"server\"").count(), 1, "{text}");
+
+        for value in [r#""""#, "null", "7"] {
+            let text = format!(r#"{{"marks":[{{"name":"a","server":{value}}}]}}"#);
+            let error = parse(&text).unwrap_err().to_string();
+            assert!(error.contains("server"), "{value}: {error}");
+            assert!(error.contains("non-empty string"), "{value}: {error}");
+        }
+    }
+
+    #[test]
+    fn mark_stores_and_updates_the_server_and_omits_it_for_local() {
+        let dir = tempfile::tempdir().unwrap();
+        let sessions = dir.path().join("sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+
+        struct FakeView;
+        impl SessionReader for FakeView {
+            fn session_view(&self, _: Option<&str>, _: &str) -> Result<crate::rex::SessionView> {
+                Ok(serde_json::from_str(
+                    r#"{"session_id":"session:1","label":"remote","windows":[{"window_id":"w","focused_block_id":"b","layers":[{"blocks":[{"block_id":"b","flavor":"com.superlogical.terminal.shell"}]}]}]}"#,
+                )?)
+            }
+
+            fn terminal_pwd(
+                &self,
+                _: Option<&str>,
+                _: &str,
+                _: &str,
+            ) -> Result<crate::rex::TerminalPwd> {
+                Ok(serde_json::from_str(r#"{"pwd":"file://host/srv/app"}"#)?)
+            }
+
+            fn terminal_process(
+                &self,
+                _: Option<&str>,
+                _: &str,
+                _: &str,
+            ) -> Result<crate::rex::TerminalProcess> {
+                Ok(serde_json::from_str(r#"{}"#)?)
+            }
+        }
+
+        let mut marks = marks_with(dir.path(), Vec::new());
+        mark(
+            &FakeView,
+            Some("THD Remote"),
+            &mut marks,
+            &sessions,
+            "session:1",
+            None,
+            |_| None,
+        )
+        .unwrap();
+        assert_eq!(marks.marks[0].server.as_deref(), Some("THD Remote"));
+        let text = std::fs::read_to_string(dir.path().join(FILE_NAME)).unwrap();
+        assert!(text.contains(r#""server": "THD Remote""#), "{text}");
+        let preset = std::fs::read_to_string(sessions.join("remote.json")).unwrap();
+        assert!(preset.contains(r#""server": "THD Remote""#), "{preset}");
+
+        mark(
+            &FakeView,
+            None,
+            &mut marks,
+            &sessions,
+            "session:1",
+            None,
+            |_| None,
+        )
+        .unwrap();
+        assert_eq!(marks.marks[0].server, None);
+        let text = std::fs::read_to_string(dir.path().join(FILE_NAME)).unwrap();
+        assert!(!text.contains("\"server\""), "{text}");
+    }
+
+    #[test]
+    fn jump_prefers_the_presets_server_over_the_marks_and_the_global_one() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("d.json"),
+            r#"{"name":"dotfiles","server":"THD Preset","tabs":[{"cwd":"/d"}]}"#,
+        )
+        .unwrap();
+        let rex = FakeRex {
+            sessions: vec![crate::rex::Session {
+                session_id: "session:1".into(),
+                label: "dotfiles".into(),
+            }],
+            ..FakeRex::default()
+        };
+        let mut marks = marks_with(
+            dir.path(),
+            vec![Mark {
+                name: "dotfiles".into(),
+                session_id: Some("session:1".into()),
+                server: Some("THD Mark".into()),
+            }],
+        );
+
+        let target = jump(
+            &rex,
+            &mut marks,
+            dir.path(),
+            &Selector::Position(1),
+            None,
+            None,
+            Some("THD Global"),
+        )
+        .unwrap();
+
+        assert_eq!(target.server.as_deref(), Some("THD Preset"));
+        assert_eq!(
+            *rex.listed_servers.borrow(),
+            vec![Some("THD Preset".to_string())]
+        );
+        assert_eq!(marks.marks[0].server.as_deref(), Some("THD Preset"));
+    }
+
+    #[test]
+    fn jump_uses_the_marks_server_over_the_global_when_the_preset_has_none() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("d.json"),
+            r#"{"name":"dotfiles","tabs":[{"cwd":"/d"}]}"#,
+        )
+        .unwrap();
+        let rex = FakeRex::default();
+        let mut marks = marks_with(
+            dir.path(),
+            vec![Mark {
+                name: "dotfiles".into(),
+                session_id: Some("session:gone".into()),
+                server: Some("THD Mark".into()),
+            }],
+        );
+
+        let target = jump(
+            &rex,
+            &mut marks,
+            dir.path(),
+            &Selector::Position(1),
+            None,
+            None,
+            Some("THD Global"),
+        )
+        .unwrap();
+
+        assert_eq!(target.server.as_deref(), Some("THD Mark"));
+        assert_eq!(
+            *rex.listed_servers.borrow(),
+            vec![Some("THD Mark".to_string())]
+        );
+        assert_eq!(
+            *rex.created_servers.borrow(),
+            vec![Some("THD Mark".to_string())]
+        );
+        assert_eq!(marks.marks[0].server.as_deref(), Some("THD Mark"));
+    }
+
+    #[test]
+    fn jump_uses_the_marks_server_without_a_preset_and_returns_it_on_the_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let rex = FakeRex {
+            sessions: vec![crate::rex::Session {
+                session_id: "session:1".into(),
+                label: "ghost".into(),
+            }],
+            ..FakeRex::default()
+        };
+        let mut marks = marks_with(
+            dir.path(),
+            vec![Mark {
+                name: "ghost".into(),
+                session_id: Some("session:gone".into()),
+                server: Some("THD Mark".into()),
+            }],
+        );
+
+        let target = jump(
+            &rex,
+            &mut marks,
+            dir.path(),
+            &Selector::Position(1),
+            None,
+            None,
+            Some("THD Global"),
+        )
+        .unwrap();
+
+        assert_eq!(target.session_id, "session:1");
+        assert_eq!(target.server.as_deref(), Some("THD Mark"));
+        assert_eq!(
+            *rex.listed_servers.borrow(),
+            vec![Some("THD Mark".to_string())]
+        );
+        assert_eq!(marks.marks[0].server.as_deref(), Some("THD Mark"));
+        assert_eq!(marks.marks[0].session_id.as_deref(), Some("session:1"));
+    }
+
+    #[test]
+    fn jump_records_the_effective_server_on_a_recorded_mark() {
+        let dir = tempfile::tempdir().unwrap();
+        let rex = FakeRex {
+            sessions: vec![crate::rex::Session {
+                session_id: "session:1".into(),
+                label: "dotfiles".into(),
+            }],
+            ..FakeRex::default()
+        };
+        let mut marks = marks_with(
+            dir.path(),
+            vec![Mark {
+                name: "dotfiles".into(),
+                session_id: Some("session:1".into()),
+                server: None,
+            }],
+        );
+
+        let target = jump(
+            &rex,
+            &mut marks,
+            dir.path(),
+            &Selector::Position(1),
+            None,
+            None,
+            Some("THD Global"),
+        )
+        .unwrap();
+
+        assert_eq!(target.session_id, "session:1");
+        assert_eq!(target.server.as_deref(), Some("THD Global"));
+        assert_eq!(marks.marks[0].server.as_deref(), Some("THD Global"));
+        let text = std::fs::read_to_string(dir.path().join(FILE_NAME)).unwrap();
+        assert!(text.contains(r#""server": "THD Global""#), "{text}");
+    }
+
 }

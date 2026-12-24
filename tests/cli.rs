@@ -10,6 +10,8 @@ use std::{
 
 use tempfile::TempDir;
 
+type MarkRecord = (String, Option<String>, Option<String>);
+
 struct Sandbox {
     dir: TempDir,
 }
@@ -41,6 +43,22 @@ impl Sandbox {
         fs::write(self.path(&file), reply).unwrap();
     }
 
+    /// Like `reply`, only when the fake rex runs with `-S SERVER` (or with no
+    /// `-S` when `server` is `"local"`).
+    fn reply_on(&self, server: &str, target: &str, reply: &str) {
+        let file = match target.split_once('@') {
+            Some((method, block)) => format!("reply.{method}.{block}.json"),
+            None => format!("reply.{target}.json"),
+        };
+        fs::write(self.path(&format!("srv.{server}.{file}")), reply).unwrap();
+    }
+
+    /// Makes the fake rex exit nonzero for `METHOD` on `server` (`"local"` for
+    /// no `-S`).
+    fn fail_on(&self, server: &str, method: &str) {
+        fs::write(self.path(&format!("fail.{server}.{method}")), "").unwrap();
+    }
+
     /// Runs the binary against a fake `rex` that logs its argv and prints the
     /// most specific reply: per method and block, per method, then `reply`.
     fn run(&self, reply: &str, args: &[&str]) -> Output {
@@ -59,13 +77,19 @@ impl Sandbox {
                 concat!(
                     "#!/bin/sh\n",
                     "printf '%s\\n' \"$*\" >> '{dir}/rex.log'\n",
-                    "method=''; last=''; previous=''\n",
+                    "method=''; last=''; previous=''; server=''\n",
                     "for arg in \"$@\"; do\n",
+                    "  if [ \"$previous\" = '-S' ]; then server=\"$arg\"; fi\n",
                     "  if [ \"$previous\" = 'call' ]; then method=\"$arg\"; fi\n",
                     "  previous=\"$arg\"; last=\"$arg\"\n",
                     "done\n",
+                    "if [ -z \"$server\" ]; then server='local'; fi\n",
                     "block=$(printf '%s' \"$last\" | sed -n 's/.*\"block_id\":\"\\([^\"]*\\)\".*/\\1/p')\n",
-                    "for f in '{dir}'/\"reply.$method.$block.json\" '{dir}'/\"reply.$method.json\" '{dir}/reply.json'; do\n",
+                    "if [ -f '{dir}/fail.'\"$server\".\"$method\" ]; then\n",
+                    "  printf 'fake rex failed %s on %s\\n' \"$method\" \"$server\" >&2\n",
+                    "  exit 1\n",
+                    "fi\n",
+                    "for f in '{dir}/srv.'\"$server\".\"reply.$method.$block.json\" '{dir}/srv.'\"$server\".\"reply.$method.json\" '{dir}/srv.'\"$server\".reply.json '{dir}'/\"reply.$method.$block.json\" '{dir}'/\"reply.$method.json\" '{dir}/reply.json'; do\n",
                     "  if [ -f \"$f\" ]; then cat \"$f\"; exit 0; fi\n",
                     "done\n",
                 ),
@@ -116,6 +140,26 @@ impl Sandbox {
                     (
                         mark["name"].as_str().unwrap().to_owned(),
                         mark["session_id"].as_str().map(str::to_owned),
+                    )
+                })
+                .collect(),
+        )
+    }
+
+    /// Every mark as `(name, session_id, server)`.
+    fn read_mark_servers(&self) -> Option<Vec<MarkRecord>> {
+        let text = fs::read_to_string(self.marks_file()).ok()?;
+        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        Some(
+            value["marks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|mark| {
+                    (
+                        mark["name"].as_str().unwrap().to_owned(),
+                        mark["session_id"].as_str().map(str::to_owned),
+                        mark["server"].as_str().map(str::to_owned),
                     )
                 })
                 .collect(),
@@ -220,13 +264,16 @@ fn menu_active_marks_duplicates_and_unlabelled_sessions() {
         stdout(&out),
         concat!(
             r#"{"title":"Active Sessions 🟢","confirm":"Switch Session","items":["#,
-            r#"{"id":"session:1","title":"work","subtitle":"session:1","icon":"code"},"#,
-            r#"{"id":"session:2","title":"work","subtitle":"session:2","icon":"code"},"#,
-            r#"{"id":"session:3","title":"(unlabelled)","icon":"code"}]}"#,
+            r#"{"id":"session:1","title":"work","subtitle":"local · session:1","icon":"code"},"#,
+            r#"{"id":"session:2","title":"work","subtitle":"local · session:2","icon":"code"},"#,
+            r#"{"id":"session:3","title":"(unlabelled)","subtitle":"local","icon":"code"}]}"#,
             "\n"
         )
     );
-    assert_eq!(s.calls(), "api call session.list {}\n");
+    assert_eq!(
+        s.calls(),
+        "api call session.list {}\napi call hosts.list {}\n"
+    );
 }
 
 #[test]
@@ -435,11 +482,14 @@ fn menu_close_names_the_committing_row() {
         stdout(&out),
         concat!(
             r#"{"title":"Kill Session 💀","confirm":"Close Session","items":["#,
-            r#"{"id":"session:1","title":"work","icon":"code"}]}"#,
+            r#"{"id":"session:1","title":"work","subtitle":"local","icon":"code"}]}"#,
             "\n"
         )
     );
-    assert_eq!(s.calls(), "api call session.list {}\n");
+    assert_eq!(
+        s.calls(),
+        "api call session.list {}\napi call hosts.list {}\n"
+    );
 }
 
 const SHELL_FLAVOR: &str = "com.superlogical.terminal.shell";
@@ -577,11 +627,14 @@ fn menu_save_lists_running_sessions() {
         stdout(&out),
         concat!(
             r#"{"title":"Save Session 💾","confirm":"Save Preset","items":["#,
-            r#"{"id":"session:1","title":"work","icon":"code"}]}"#,
+            r#"{"id":"session:1","title":"work","subtitle":"local","icon":"code"}]}"#,
             "\n"
         )
     );
-    assert_eq!(s.calls(), "api call session.list {}\n");
+    assert_eq!(
+        s.calls(),
+        "api call session.list {}\napi call hosts.list {}\n"
+    );
 }
 
 #[test]
@@ -2601,7 +2654,10 @@ fn menu_commands_and_kill_use_the_global_server() {
         assert!(stdout(&out).contains(r#""id":"session:1"#), "{mode}: {}", stdout(&out));
         assert_eq!(
             s.calls(),
-            "-S THD MacBook Pro api call session.list {}\n",
+            concat!(
+                "-S THD MacBook Pro api call session.list {}\n",
+                "-S THD MacBook Pro api call hosts.list {}\n"
+            ),
             "{mode}"
         );
     }
@@ -2801,6 +2857,14 @@ fn mark_uses_the_global_server_and_records_it_in_the_saved_preset() {
     assert_eq!(
         fs::read_to_string(s.sessions_file("web-app.json")).unwrap(),
         saved_web_app_on_server(&s.path("home"))
+    );
+    assert_eq!(
+        s.read_mark_servers(),
+        Some(vec![(
+            "web app".to_owned(),
+            Some("session:1".to_owned()),
+            Some("THD MacBook Pro".to_owned())
+        )])
     );
     assert_eq!(
         s.calls(),
@@ -3143,10 +3207,390 @@ fn bridge_routes_remote_targets_to_select_and_keeps_local_queueing() {
         "jump_mark_with_client(ctx.client_id, \"--\", choice)",
         "M.jump(args.project, ctx.client_id)",
         "jump_mark_with_client(ctx.client_id, \"--position\", args.position)",
-        "if M.SERVER ~= nil then",
+        "local encoded_remote = type(choice) == \"string\" and choice:sub(1, 7) == \"remote:\"",
+        "if M.SERVER ~= nil or encoded_remote then",
         "M.run(\"select\", \"--client-id\", ctx.client_id, \"--\", choice)",
         "rex.client.queue(\"session.select\"",
+        "M.run(\"save\", \"--overwrite\", saved.name, \"--\", choice)",
+        "M.run(\"menu\", \"save\")",
+        "M.run(\"mark\", \"--\", session_id)",
     ] {
         assert!(lua.contains(expected), "missing {expected}");
     }
+}
+
+
+// ---- all configured hosts ----
+
+fn hex_label(label: &str) -> String {
+    label.bytes().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn remote_ref(label: &str, session_id: &str) -> String {
+    format!("remote:{}:{session_id}", hex_label(label))
+}
+
+const REMOTE_HOST: &str = "THD MacBook Pro";
+
+#[test]
+fn menu_active_close_and_save_aggregate_hosts_with_host_labels_and_skip_unreachable() {
+    for mode in ["active", "close", "save"] {
+        let s = Sandbox::new();
+        s.reply_on(
+            "local",
+            "hosts.list",
+            r#"{"hosts":[
+                {"label":"THD MacBook Pro","id":"host:1","endpoints":[]},
+                {"label":"LOCAL"},
+                {"label":"Unreachable"}
+            ]}"#,
+        );
+        s.reply_on(
+            "local",
+            "session.list",
+            r#"{"sessions":[{"session_id":"session:l1","label":"work"}]}"#,
+        );
+        s.reply_on(
+            REMOTE_HOST,
+            "session.list",
+            r#"{"sessions":[
+                {"session_id":"session:r1","label":"work"},
+                {"session_id":"session:r2","label":"notes"}
+            ]}"#,
+        );
+        s.fail_on("Unreachable", "session.list");
+
+        let out = s.run("{}", &["menu", mode]);
+
+        assert_eq!(out.status.code(), Some(0), "{mode}: {}", stderr(&out));
+        let value: serde_json::Value = serde_json::from_str(stdout(&out)).unwrap();
+        assert_eq!(
+            value["items"],
+            serde_json::json!([
+                {
+                    "id": "session:l1",
+                    "title": "work",
+                    "subtitle": "local · session:l1",
+                    "icon": "code"
+                },
+                {
+                    "id": remote_ref(REMOTE_HOST, "session:r1"),
+                    "title": "work",
+                    "subtitle": "THD MacBook Pro · session:r1",
+                    "icon": "code"
+                },
+                {
+                    "id": remote_ref(REMOTE_HOST, "session:r2"),
+                    "title": "notes",
+                    "subtitle": "THD MacBook Pro",
+                    "icon": "code"
+                }
+            ]),
+            "{mode}: {}",
+            stdout(&out)
+        );
+        assert_eq!(
+            s.calls(),
+            concat!(
+                "api call session.list {}\n",
+                "api call hosts.list {}\n",
+                "-S THD MacBook Pro api call session.list {}\n",
+                "-S Unreachable api call session.list {}\n"
+            ),
+            "{mode}"
+        );
+    }
+}
+
+#[test]
+fn kill_encoded_remote_ref_destroys_raw_session_id_on_its_server_and_unmarks_it() {
+    let s = Sandbox::new();
+    s.marks(&[("remote", Some("session:r1"))]);
+
+    let out = s.run(
+        "{}",
+        &["kill", "--", &remote_ref(REMOTE_HOST, "session:r1")],
+    );
+
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(stdout(&out), "");
+    assert_eq!(
+        s.calls(),
+        format!("-S {REMOTE_HOST} api call session.destroy {{\"session_id\":\"session:r1\"}}\n")
+    );
+    assert_eq!(s.read_marks(), Some(vec![]));
+}
+
+#[test]
+fn save_encoded_remote_ref_reads_and_records_the_raw_session_on_its_server() {
+    let s = Sandbox::new();
+    reply_three_tabs(&s, "web app");
+
+    let out = s.run(
+        "{}",
+        &["save", "--", &remote_ref(REMOTE_HOST, "session:r1")],
+    );
+
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(
+        fs::read_to_string(s.sessions_file("web-app.json")).unwrap(),
+        saved_web_app_on_server(&s.path("home"))
+    );
+    let expected_calls = ALL_SAVE_CALLS.replace("session:1", "session:r1");
+    assert_eq!(s.calls(), server_calls(&expected_calls, REMOTE_HOST));
+}
+
+#[test]
+fn save_overwrite_encoded_remote_ref_writes_the_preset_on_that_server() {
+    let s = Sandbox::new();
+    s.preset(
+        "custom.json",
+        r#"{"name":"web app","tabs":[{"cwd":"/old"}]}"#,
+    );
+    reply_three_tabs(&s, "web app");
+
+    let out = s.run(
+        "{}",
+        &[
+            "save",
+            "--overwrite",
+            "web app",
+            "--",
+            &remote_ref(REMOTE_HOST, "session:r1"),
+        ],
+    );
+
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(
+        fs::read_to_string(s.sessions_file("custom.json")).unwrap(),
+        saved_web_app_on_server(&s.path("home"))
+    );
+    let expected_calls = ALL_SAVE_CALLS.replace("session:1", "session:r1");
+    assert_eq!(s.calls(), server_calls(&expected_calls, REMOTE_HOST));
+}
+
+#[test]
+fn mark_encoded_remote_ref_saves_the_preset_and_records_the_server_in_the_mark() {
+    let s = Sandbox::new();
+    reply_three_tabs(&s, "web app");
+
+    let out = s.run(
+        "{}",
+        &["mark", "--", &remote_ref(REMOTE_HOST, "session:r1")],
+    );
+
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(
+        stdout(&out),
+        "{\"status\":\"added\",\"name\":\"web app\",\"position\":1,\"key\":\"q\",\"saved\":true}\n"
+    );
+    assert_eq!(
+        fs::read_to_string(s.sessions_file("web-app.json")).unwrap(),
+        saved_web_app_on_server(&s.path("home"))
+    );
+    assert_eq!(
+        s.read_mark_servers(),
+        Some(vec![(
+            "web app".to_owned(),
+            Some("session:r1".to_owned()),
+            Some(REMOTE_HOST.to_owned())
+        )])
+    );
+    let expected_calls = ALL_SAVE_CALLS.replace("session:1", "session:r1");
+    assert_eq!(s.calls(), server_calls(&expected_calls, REMOTE_HOST));
+}
+
+#[test]
+fn mark_raw_remote_session_id_falls_back_to_the_configured_host() {
+    let s = Sandbox::new();
+    reply_three_tabs(&s, "web app");
+    s.fail_on("local", "session.view");
+    s.reply_on(
+        "local",
+        "hosts.list",
+        &format!(r#"{{"hosts":[{{"label":"{REMOTE_HOST}"}}]}}"#),
+    );
+
+    let out = s.run("{}", &["mark", "--", "session:remote"]);
+
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(
+        stdout(&out),
+        "{\"status\":\"added\",\"name\":\"web app\",\"position\":1,\"key\":\"q\",\"saved\":true}\n"
+    );
+    assert_eq!(
+        fs::read_to_string(s.sessions_file("web-app.json")).unwrap(),
+        saved_web_app_on_server(&s.path("home"))
+    );
+    assert_eq!(
+        s.read_mark_servers(),
+        Some(vec![(
+            "web app".to_owned(),
+            Some("session:remote".to_owned()),
+            Some(REMOTE_HOST.to_owned())
+        )])
+    );
+    let fallback = ALL_SAVE_CALLS.replace("session:1", "session:remote");
+    assert_eq!(
+        s.calls(),
+        format!(
+            concat!(
+                "api call session.view {{\"session_id\":\"session:remote\"}}\n",
+                "api call hosts.list {{}}\n",
+                "{}"
+            ),
+            server_calls(&fallback, REMOTE_HOST)
+        )
+    );
+}
+
+#[test]
+fn mark_fallback_writes_nothing_when_no_configured_host_has_the_session() {
+    let s = Sandbox::new();
+    s.fail_on("local", "session.view");
+    s.fail_on(REMOTE_HOST, "session.view");
+    s.reply_on(
+        "local",
+        "hosts.list",
+        &format!(r#"{{"hosts":[{{"label":"{REMOTE_HOST}"}}]}}"#),
+    );
+
+    let out = s.run("{}", &["mark", "--", "session:remote"]);
+
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(stdout(&out), "");
+    assert!(
+        stderr(&out).starts_with("rex-session-manager: "),
+        "{}",
+        stderr(&out)
+    );
+    assert_eq!(s.read_marks(), None);
+    assert!(s.sessions_listing().is_empty());
+}
+
+#[test]
+fn jump_mark_uses_the_marks_recorded_server_and_returns_it_for_selection() {
+    let s = Sandbox::new();
+    fs::create_dir_all(s.path("state")).unwrap();
+    let marks = r#"{"marks":[{"name":"dotfiles","session_id":"session:r1","server":"THD MacBook Pro"}]}"#;
+    fs::write(s.marks_file(), marks).unwrap();
+    s.reply_on(
+        REMOTE_HOST,
+        "session.list",
+        r#"{"sessions":[{"session_id":"session:r1","label":"dotfiles"}]}"#,
+    );
+
+    let out = s.run(
+        "{}",
+        &["--server", "THD Global", "jump-mark", "--position", "1"],
+    );
+
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(
+        stdout(&out),
+        "{\"session_id\":\"session:r1\",\"server\":\"THD MacBook Pro\"}\n"
+    );
+    assert_eq!(
+        s.calls(),
+        format!("-S {REMOTE_HOST} api call session.list {{}}\n")
+    );
+    assert_eq!(fs::read_to_string(s.marks_file()).unwrap(), marks);
+    assert_eq!(
+        s.read_mark_servers(),
+        Some(vec![(
+            "dotfiles".to_owned(),
+            Some("session:r1".to_owned()),
+            Some(REMOTE_HOST.to_owned())
+        )])
+    );
+}
+
+#[test]
+fn jump_mark_records_the_effective_server_on_the_mark_when_jumping() {
+    let s = Sandbox::new();
+    s.marks(&[("dotfiles", Some("session:g1"))]);
+    s.reply(
+        "session.list",
+        r#"{"sessions":[{"session_id":"session:g1","label":"dotfiles"}]}"#,
+    );
+
+    let out = s.run(
+        "{}",
+        &["--server", "THD Global", "jump-mark", "--position", "1"],
+    );
+
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(
+        stdout(&out),
+        "{\"session_id\":\"session:g1\",\"server\":\"THD Global\"}\n"
+    );
+    assert_eq!(s.calls(), "-S THD Global api call session.list {}\n");
+    assert_eq!(
+        s.read_mark_servers(),
+        Some(vec![(
+            "dotfiles".to_owned(),
+            Some("session:g1".to_owned()),
+            Some("THD Global".to_owned())
+        )])
+    );
+}
+
+#[test]
+fn select_parses_an_encoded_remote_ref_before_target_server_and_global_server() {
+    let s = Sandbox::new();
+    s.reply("client.inspect", LOCAL_APP_CLIENT);
+    s.reply("client.list", LIST_WRONG_LABEL_THEN_MATCH);
+    s.reply("client.perform", "{}");
+
+    let reference = remote_ref(REMOTE_HOST, "session:remote");
+    let out = s.run(
+        "{}",
+        &[
+            "--server",
+            "THD Global",
+            "select",
+            "--target-server",
+            "THD Target",
+            "--client-id",
+            "client-local",
+            "--",
+            &reference,
+        ],
+    );
+
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(stdout(&out), "");
+    let calls = s.calls();
+    let lines: Vec<_> = calls.lines().collect();
+    assert_eq!(lines.len(), 3, "{calls}");
+    assert_eq!(
+        lines[0],
+        r#"api call client.inspect {"client_id":"client-local"}"#
+    );
+    assert_eq!(
+        lines[1],
+        format!("-S {REMOTE_HOST} api call client.list {{}}")
+    );
+    assert_perform_line(
+        lines[2],
+        Some(REMOTE_HOST),
+        &serde_json::json!({
+            "client_id": "client-remote",
+            "action": "session.select",
+            "args": {"session_id": "session:remote"}
+        }),
+        10000,
+    );
+}
+
+#[test]
+fn malformed_remote_session_ref_exits_before_calling_rex() {
+    let s = Sandbox::new();
+
+    let out = s.run("{}", &["kill", "--", "remote:zz:session:1"]);
+
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(stdout(&out), "");
+    assert!(stderr(&out).contains("remote"), "{}", stderr(&out));
+    assert_eq!(s.calls(), "");
 }

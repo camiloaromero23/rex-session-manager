@@ -277,9 +277,13 @@ local function session_manager(ctx, args)
   if mode == "projects" then
     M.jump(choice, ctx.client_id)
   elseif mode == "active" then
-    if M.SERVER ~= nil then
-      -- M.run adds the global --server, so the binary selects through the
-      -- target server's matching app client.
+    -- A remote row's encoded id names its own server; M.SERVER covers the
+    -- base rows too. Either way the binary selects through the target
+    -- server's matching app client. A local row stays queued.
+    local encoded_remote = type(choice) == "string" and choice:sub(1, 7) == "remote:"
+    if M.SERVER ~= nil or encoded_remote then
+      -- M.run adds the global --server when set; the binary parses the
+      -- encoded id's own server first.
       M.run("select", "--client-id", ctx.client_id, "--", choice)
     else
       -- pcall keeps the native message free of a Lua file:line prefix. It wraps

@@ -164,6 +164,10 @@ mod tests {
     }
 
     impl RexApi for FakeRex {
+        fn list_hosts(&self, _: Option<&str>) -> Result<Vec<crate::rex::Host>> {
+            Ok(Vec::new())
+        }
+
         fn list_sessions(&self, server: Option<&str>) -> Result<Vec<Session>> {
             self.listed_servers
                 .borrow_mut()
